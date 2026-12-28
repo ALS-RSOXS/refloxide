@@ -55,8 +55,10 @@ test-matrix-cov:
 
 
 # Dependency vulnerability scanning
+# GHSA-rr9w-vmjp-9cg9: Pillow ImageMath crash, no fixed release yet. Pillow is only
+# pulled in by matplotlib (dev group). The scan fails again once a fix exists.
 pysentry:
-	uv run pysentry-rs
+	uv run pysentry-rs --ignore-while-no-fix GHSA-rr9w-vmjp-9cg9
 
 
 # Documentation
