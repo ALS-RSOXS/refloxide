@@ -95,7 +95,7 @@ override-dependencies = [
     # jupyter / httpx stacks pull anyio; force TLS/IDNA + stderr-drain floors.
     "anyio>=4.14.2",
     # mkdocs / jupyter stack pull tornado; force curl-client + StaticFile floors.
-    "tornado>=6.5.9",
+    "tornado>=6.6",
     # marimo still declares pymdown-extensions<11; override past that for GHSA-9xwg.
     "pymdown-extensions>=11.0.0",
 ]
