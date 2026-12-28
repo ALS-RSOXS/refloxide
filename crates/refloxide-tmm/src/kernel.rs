@@ -2,8 +2,9 @@
 //!
 //! This module owns the per-(q, stack) inner loop of the uniaxial-z 4x4
 //! solver in a form that is portable to accelerator backends: no heap
-//! allocation, no `nalgebra`, plain `[..; 4]` arrays, and a flat
-//! plain-old-data layer description ([`LayerCoeffs`]). Arithmetic is generic
+//! allocation in the per-point solvers, no `nalgebra`, plain `[..; 4]`
+//! arrays, and a flat plain-old-data layer description ([`LayerCoeffs`],
+//! hoisted to [`RecursiveLayer`] for the recursion). Arithmetic is generic
 //! over [`Real`] so the identical code path can be evaluated in `f32` to
 //! quantify single-precision error before committing to GPU precision modes.
 //!
@@ -21,10 +22,12 @@ use refloxide_core::error::{RefloxideError, Result};
 use refloxide_core::math::exact_inv_4x4_generic;
 pub use refloxide_core::{LayerCoeffs, Real};
 
+mod adjoint;
 mod general;
 mod rmatrix;
 mod tangent;
 
+pub use adjoint::{solve_point_recursive_vjp, LayerGrad};
 pub use general::{solve_point_general, GeneralLayer};
 pub use rmatrix::solve_point_rmatrix;
 pub use tangent::solve_point_recursive_jvp;
@@ -114,78 +117,202 @@ pub fn solve_point<T: Real>(q: T, k0: T, layers: &[LayerCoeffs<T>]) -> Result<Po
 /// # Returns
 /// Reflectance in the [`PointResult`] packing, `[[R_pp, 0], [0, R_ss]]`.
 pub fn solve_point_recursive<T: Real>(q: T, k0: T, layers: &[LayerCoeffs<T>]) -> [[T; 2]; 2] {
-    let n = layers.len();
-    let kz_vac = (q * T::lit(0.5)).max(-k0).min(k0);
-    let neg_kzv2 = Complex::new(-(kz_vac * kz_vac), T::zero());
     let k0sq = k0 * k0;
-    let one = Complex::new(T::one(), T::zero());
-    let two_i = Complex::new(T::zero(), T::lit(2.0));
+    let r = recurse(q, k0, layers.len(), |j| {
+        RecursiveLayer::new(
+            k0sq,
+            &layers[j.saturating_sub(1)],
+            &layers[j],
+            j + 1 == layers.len(),
+        )
+    });
+    [[r[0], T::zero()], [T::zero(), r[1]]]
+}
 
-    let modes = |l: &LayerCoeffs<T>| {
-        let e_o = one + l.chi_o;
-        let (k_o, k_e, x_e) = mode_kz(l.chi_o, l.chi_e, k0sq, neg_kzv2);
-        let pi = l.chi_o + l.chi_e + l.chi_o * l.chi_e;
+/// Principal complex square root with the branch rule of the GPU kernels.
+///
+/// With `r = |z|` and `t = sqrt((r + |re|) / 2)`, returns `(t, im / 2t)` for
+/// `re >= 0` and `(|im| / 2t, +-t)` for `re < 0`, the sign of the imaginary
+/// part following `im >= 0`. A zero imaginary part of either sign counts as
+/// `+0`, so a lossless medium (`chi.im = -0`) below the critical angle takes
+/// the decaying root `Im >= 0`, the limit of a vanishing positive absorption.
+/// `Complex::sqrt` would follow the sign of `-0` onto the growing root.
+/// Neither branch subtracts nearly equal numbers. Returns `0` at `z == 0`.
+/// Same arithmetic as `csqrt` in `refloxide-gpu`'s `recursive.wgsl`.
+#[inline(always)]
+pub fn csqrt<T: Real>(z: Complex<T>) -> Complex<T> {
+    let r = (z.re * z.re + z.im * z.im).sqrt();
+    if r == T::zero() {
+        return Complex::new(T::zero(), T::zero());
+    }
+    let t = (T::lit(0.5) * (r + z.re.abs())).sqrt();
+    let two_t = t + t;
+    if z.re >= T::zero() {
+        Complex::new(t, z.im / two_t)
+    } else {
+        Complex::new(z.im.abs() / two_t, if z.im >= T::zero() { t } else { -t })
+    }
+}
+
+/// q-independent quantities of one layer row and the interface above it.
+///
+/// Built by [`hoist_layers`] once per stack and energy so the per-point
+/// recursion ([`solve_point_hoisted`]) is left with two square roots, four
+/// exponentials and four divisions per interface. Row `0` (the fronting)
+/// has no interface above it; its interface fields are unused.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RecursiveLayer<T: Real> {
+    /// `chi_o k0^2` in `1/Angstrom^2`.
+    pub a_o: Complex<T>,
+    /// `chi_e k0^2` in `1/Angstrom^2`.
+    pub a_e: Complex<T>,
+    /// `1 + nu = 1 + (chi_e - chi_o) / (1 + chi_o)`.
+    pub one_nu: Complex<T>,
+    /// `1 / (1 + nu)`.
+    pub inv_one_nu: Complex<T>,
+    /// `1 / eps_o = 1 / (1 + chi_o)`.
+    pub inv_e_o: Complex<T>,
+    /// `pi = chi_o + chi_e + chi_o chi_e = eps_o eps_e - 1`.
+    pub pi: Complex<T>,
+    /// `(chi_o[above] - chi_o) k0^2` in `1/Angstrom^2`.
+    pub d_o: Complex<T>,
+    /// `(chi_e[above] - chi_e) k0^2` in `1/Angstrom^2`.
+    pub d_e: Complex<T>,
+    /// `1 / ((1 + pi[above]) (1 + pi))`.
+    pub inv_pp: Complex<T>,
+    /// `-2 sigma^2` in `Angstrom^2`, the Nevot-Croce exponent factor.
+    pub s2: T,
+    /// `2 d` in Angstroms; zero for the backing row, whose thickness is ignored.
+    pub two_d: T,
+}
+
+impl<T: Real> RecursiveLayer<T> {
+    /// Record for row `this` below row `above`; `backing` zeroes the thickness.
+    #[inline(always)]
+    fn new(k0sq: T, above: &LayerCoeffs<T>, this: &LayerCoeffs<T>, backing: bool) -> Self {
+        let one = Complex::new(T::one(), T::zero());
+        let pi_of = |l: &LayerCoeffs<T>| l.chi_o + l.chi_e + l.chi_o * l.chi_e;
+        let e_o = one + this.chi_o;
+        let one_nu = one + (this.chi_e - this.chi_o) / e_o;
+        let pi = pi_of(this);
+        Self {
+            a_o: this.chi_o * k0sq,
+            a_e: this.chi_e * k0sq,
+            one_nu,
+            inv_one_nu: one / one_nu,
+            inv_e_o: one / e_o,
+            pi,
+            d_o: (above.chi_o - this.chi_o) * k0sq,
+            d_e: (above.chi_e - this.chi_e) * k0sq,
+            inv_pp: one / ((one + pi_of(above)) * (one + pi)),
+            s2: T::lit(-2.0) * this.sigma * this.sigma,
+            two_d: if backing {
+                T::zero()
+            } else {
+                this.thickness + this.thickness
+            },
+        }
+    }
+
+    /// Mode wavevectors at `kzv2 = (q/2)^2`.
+    #[inline(always)]
+    fn modes(&self, kzv2: T) -> RecursiveModes<T> {
+        let x_e = Complex::new(self.a_e.re + kzv2, self.a_e.im);
+        let k_o = csqrt(Complex::new(self.a_o.re + kzv2, self.a_o.im));
+        let k_e = csqrt(self.one_nu * x_e) * self.inv_one_nu;
         RecursiveModes {
             k_o,
             k_e,
-            z: k_e / e_o,
+            z: k_e * self.inv_e_o,
             x_e,
-            pi,
         }
-    };
-    let fresnel = |a: &LayerCoeffs<T>,
-                   ma: &RecursiveModes<T>,
-                   b: &LayerCoeffs<T>,
-                   mb: &RecursiveModes<T>,
-                   sigma: T| {
-        let s2 = Complex::new(T::lit(-2.0) * sigma * sigma, T::zero());
-        let dk = (a.chi_o - b.chi_o) * k0sq / (ma.k_o + mb.k_o);
-        let r_s = dk / (ma.k_o + mb.k_o) * (s2 * ma.k_o * mb.k_o).exp();
-        let num = (a.chi_e - b.chi_e) * k0sq + ma.x_e * mb.pi - mb.x_e * ma.pi;
-        let dz = num / ((one + ma.pi) * (one + mb.pi) * (ma.z + mb.z));
-        let r_p = dz / (ma.z + mb.z) * (s2 * ma.k_e * mb.k_e).exp();
-        (r_s, r_p)
-    };
-
-    let mut below = modes(&layers[n - 1]);
-    let above = modes(&layers[n - 2]);
-    let (mut x_s, mut x_p) = fresnel(
-        &layers[n - 2],
-        &above,
-        &layers[n - 1],
-        &below,
-        layers[n - 1].sigma,
-    );
-    below = above;
-    for j in (1..n - 1).rev() {
-        let above = modes(&layers[j - 1]);
-        let (r_s, r_p) = fresnel(&layers[j - 1], &above, &layers[j], &below, layers[j].sigma);
-        let d = Complex::new(layers[j].thickness, T::zero());
-        let ph_s = (two_i * below.k_o * d).exp();
-        let ph_p = (two_i * below.k_e * d).exp();
-        x_s = (r_s + x_s * ph_s) / (one + r_s * x_s * ph_s);
-        x_p = (r_p + x_p * ph_p) / (one + r_p * x_p * ph_p);
-        below = above;
     }
-    [
-        [x_p.norm_sqr().min(T::one()), T::zero()],
-        [T::zero(), x_s.norm_sqr().min(T::one())],
-    ]
 }
 
+/// Hoists the q-independent part of the recursion for one stack.
+///
+/// # Parameters
+/// - `k0`: vacuum wavenumber in `1/Angstrom`, positive.
+/// - `layers`: fronting, interior slabs, backing; length at least two.
+///
+/// # Returns
+/// One [`RecursiveLayer`] per row, for [`solve_point_hoisted`].
+pub fn hoist_layers<T: Real>(k0: T, layers: &[LayerCoeffs<T>]) -> Vec<RecursiveLayer<T>> {
+    let k0sq = k0 * k0;
+    let n = layers.len();
+    (0..n)
+        .map(|j| RecursiveLayer::new(k0sq, &layers[j.saturating_sub(1)], &layers[j], j + 1 == n))
+        .collect()
+}
+
+/// [`solve_point_recursive`] on records hoisted by [`hoist_layers`].
+///
+/// # Parameters
+/// - `q`: scattering vector in `1/Angstrom`; clamped so that
+///   `|q / (2 k0)| <= 1`.
+/// - `k0`: the wavenumber the records were hoisted with.
+/// - `layers`: hoisted records, length at least two.
+///
+/// # Returns
+/// `[R_pp, R_ss]`, each clamped to at most one.
+pub fn solve_point_hoisted<T: Real>(q: T, k0: T, layers: &[RecursiveLayer<T>]) -> [T; 2] {
+    recurse(q, k0, layers.len(), |j| layers[j])
+}
+
+/// Mode quantities of one layer at one q-point.
 struct RecursiveModes<T: Real> {
     k_o: Complex<T>,
     k_e: Complex<T>,
     z: Complex<T>,
     x_e: Complex<T>,
-    pi: Complex<T>,
+}
+
+/// Bottom-up Parratt recursion over `n` rows supplied by `row(j)`.
+///
+/// `row` is called once per row, from the backing up, so callers can either
+/// index hoisted records or build them on the fly without allocating.
+#[inline(always)]
+fn recurse<T: Real, F: Fn(usize) -> RecursiveLayer<T>>(q: T, k0: T, n: usize, row: F) -> [T; 2] {
+    let kz = (q * T::lit(0.5)).max(-k0).min(k0);
+    let kzv2 = kz * kz;
+    let one = Complex::new(T::one(), T::zero());
+    // Interface coefficients between row `a` (above) and row `b` (below).
+    let fresnel = |la: &RecursiveLayer<T>,
+                   ma: &RecursiveModes<T>,
+                   lb: &RecursiveLayer<T>,
+                   mb: &RecursiveModes<T>| {
+        let inv_k = one / (ma.k_o + mb.k_o);
+        let r_s = lb.d_o * inv_k * inv_k * (ma.k_o * mb.k_o * lb.s2).exp();
+        let num = lb.d_e + ma.x_e * lb.pi - mb.x_e * la.pi;
+        let inv_z = one / (ma.z + mb.z);
+        let r_p = num * lb.inv_pp * inv_z * inv_z * (ma.k_e * mb.k_e * lb.s2).exp();
+        (r_s, r_p)
+    };
+    // `exp(2 i k d)` for the propagation through row `l`.
+    let phase = |k: Complex<T>, two_d: T| Complex::new(-k.im * two_d, k.re * two_d).exp();
+
+    let mut lb = row(n - 1);
+    let mut mb = lb.modes(kzv2);
+    let mut la = row(n - 2);
+    let mut ma = la.modes(kzv2);
+    let (mut x_s, mut x_p) = fresnel(&la, &ma, &lb, &mb);
+    for j in (1..n - 1).rev() {
+        (lb, mb) = (la, ma);
+        la = row(j - 1);
+        ma = la.modes(kzv2);
+        let (r_s, r_p) = fresnel(&la, &ma, &lb, &mb);
+        let ys = x_s * phase(mb.k_o, lb.two_d);
+        let yp = x_p * phase(mb.k_e, lb.two_d);
+        x_s = (r_s + ys) / (one + r_s * ys);
+        x_p = (r_p + yp) / (one + r_p * yp);
+    }
+    [x_p.norm_sqr().min(T::one()), x_s.norm_sqr().min(T::one())]
 }
 
 /// Ordinary and extraordinary `kz` plus `X_e = chi_e k0^2 + (q/2)^2`.
 ///
-/// Sums with the vacuum term are written as subtractions of `-(q/2)^2` so an
-/// input `-0` imaginary part survives and lossless evanescent media keep the
-/// same square-root branch as the legacy `eps k0^2 - kx^2` form.
+/// Roots go through [`csqrt`], so a zero imaginary part of either sign
+/// (a lossless medium) takes the decaying branch.
 #[inline]
 fn mode_kz<T: Real>(
     chi_o: Complex<T>,
@@ -196,8 +323,8 @@ fn mode_kz<T: Real>(
     let one = Complex::new(T::one(), T::zero());
     let one_nu = one + (chi_e - chi_o) / (one + chi_o);
     let x_e = chi_e * k0sq - neg_kzv2;
-    let k_o = (chi_o * k0sq - neg_kzv2).sqrt();
-    let k_e = (one_nu * x_e).sqrt() / one_nu;
+    let k_o = csqrt(chi_o * k0sq - neg_kzv2);
+    let k_e = csqrt(one_nu * x_e) / one_nu;
     (k_o, k_e, x_e)
 }
 
@@ -271,17 +398,43 @@ pub fn solve_flat_recursive<T: Real>(
 ) -> Result<Vec<[T; 2]>> {
     check_flat(k0.len(), layers.len(), n_layers)?;
     let n_q = q.len();
-    let solve = |idx: usize| {
-        let (si, qi) = (idx / n_q, idx % n_q);
-        let r = solve_point_recursive(q[qi], k0[si], &layers[si * n_layers..(si + 1) * n_layers]);
-        [r[0][0], r[1][1]]
-    };
-    let total = k0.len() * n_q;
-    Ok(if parallel {
-        (0..total).into_par_iter().map(solve).collect()
+    let mut out = vec![[T::zero(); 2]; k0.len() * n_q];
+    if n_q == 0 {
+        return Ok(out);
+    }
+    // Records are hoisted inside each stack's task, so only the stacks being
+    // solved at the moment hold them.
+    if parallel {
+        out.par_chunks_mut(n_q)
+            .zip(layers.par_chunks_exact(n_layers).zip(k0))
+            .for_each(|(chunk, (stack, &k))| solve_stack_hoisted(q, k, stack, chunk, true));
     } else {
-        (0..total).map(solve).collect()
-    })
+        let stacks = layers.chunks_exact(n_layers).zip(k0);
+        for (chunk, (stack, &k)) in out.chunks_mut(n_q).zip(stacks) {
+            solve_stack_hoisted(q, k, stack, chunk, false);
+        }
+    }
+    Ok(out)
+}
+
+/// Hoists one stack and writes `[R_pp, R_ss]` at `q[i]` into `out[i]`.
+///
+/// The records live only for this call. With `parallel`, points are spread
+/// over rayon, so a single deep stack still uses every core.
+pub(crate) fn solve_stack_hoisted<T: Real>(
+    q: &[T],
+    k0: T,
+    stack: &[LayerCoeffs<T>],
+    out: &mut [[T; 2]],
+    parallel: bool,
+) {
+    let hoisted = hoist_layers(k0, stack);
+    let solve = |(o, &qi): (&mut [T; 2], &T)| *o = solve_point_hoisted(qi, k0, &hoisted);
+    if parallel {
+        out.par_iter_mut().zip(q).for_each(solve);
+    } else {
+        out.iter_mut().zip(q).for_each(solve);
+    }
 }
 
 /// Batched [`solve_point_rmatrix`] over equal-depth stacks and a shared q-grid.
@@ -455,6 +608,170 @@ mod tests {
             }
             assert_eq!(rmx[0][1], 0.0);
             assert_eq!(rmx[1][0], 0.0);
+        }
+    }
+
+    /// Vacuum, one absorbing film, and a backing with `chi = conj(-2 (2e-3 + i beta))`.
+    fn lossless_backing_stack(backing_im: f64) -> [LayerCoeffs<f64>; 3] {
+        let iso = |chi: Complex<f64>, d: f64| LayerCoeffs {
+            chi_o: chi,
+            chi_e: chi,
+            thickness: d,
+            sigma: 0.0,
+        };
+        let film = (Complex::new(3e-3, 1e-3) * -2.0).conj();
+        [
+            iso(Complex::new(0.0, 0.0), 0.0),
+            iso(film, 100.0),
+            iso(Complex::new(-4e-3, backing_im), 0.0),
+        ]
+    }
+
+    #[test]
+    fn lossless_backing_takes_decaying_root() {
+        let k0 = refloxide_core::wavenumber(270.0);
+        let expected = [0.780222, 0.658493, 0.481433];
+        let zero_beta = lossless_backing_stack(-0.0);
+        let tiny_beta = lossless_backing_stack(2.0 * 1e-12);
+        let flat = vec![
+            LayerCoeffs::<f64> {
+                chi_o: Complex::new(0.0, 0.0),
+                chi_e: Complex::new(0.0, 0.0),
+                thickness: 0.0,
+                sigma: 0.0,
+            };
+            3
+        ];
+        for (q, want) in [0.008, 0.012, 0.016].into_iter().zip(expected) {
+            let rec = solve_point_recursive(q, k0, &zero_beta)[1][1];
+            let rec_tiny = solve_point_recursive(q, k0, &tiny_beta)[1][1];
+            assert!(
+                (rec - want).abs() < 1e-5,
+                "q={q}: recursive R_ss {rec} != {want}"
+            );
+            assert!(
+                (rec - rec_tiny).abs() < 1e-6,
+                "q={q}: {rec} vs beta=1e-12 {rec_tiny}"
+            );
+
+            let tmm = solve_point(q, k0, &zero_beta).unwrap().0[1][1];
+            let tmm_tiny = solve_point(q, k0, &tiny_beta).unwrap().0[1][1];
+            assert!((tmm - want).abs() < 1e-5, "q={q}: 4x4 R_ss {tmm} != {want}");
+            assert!(
+                (tmm - tmm_tiny).abs() < 1e-6,
+                "q={q}: 4x4 {tmm} vs {tmm_tiny}"
+            );
+
+            let jvp = solve_point_recursive_jvp(q, 0.0, k0, &zero_beta, &flat).0[1];
+            assert!((jvp - want).abs() < 1e-5, "q={q}: jvp R_ss {jvp} != {want}");
+            assert!(
+                (jvp - rec_tiny).abs() < 1e-6,
+                "q={q}: jvp {jvp} vs {rec_tiny}"
+            );
+        }
+    }
+
+    /// The recursion as it stood before the hoisted record, with `Complex::sqrt`.
+    fn legacy_recursive(q: f64, k0: f64, layers: &[LayerCoeffs<f64>]) -> [f64; 2] {
+        type C = Complex<f64>;
+        let n = layers.len();
+        let kz_vac = (q * 0.5).max(-k0).min(k0);
+        let neg_kzv2 = C::new(-(kz_vac * kz_vac), 0.0);
+        let k0sq = k0 * k0;
+        let one = C::new(1.0, 0.0);
+        let two_i = C::new(0.0, 2.0);
+        let modes = |l: &LayerCoeffs<f64>| {
+            let e_o = one + l.chi_o;
+            let one_nu = one + (l.chi_e - l.chi_o) / e_o;
+            let x_e = l.chi_e * k0sq - neg_kzv2;
+            let k_o = (l.chi_o * k0sq - neg_kzv2).sqrt();
+            let k_e = (one_nu * x_e).sqrt() / one_nu;
+            let pi = l.chi_o + l.chi_e + l.chi_o * l.chi_e;
+            (k_o, k_e, k_e / e_o, x_e, pi)
+        };
+        let fresnel = |a: &LayerCoeffs<f64>,
+                       ma: (C, C, C, C, C),
+                       b: &LayerCoeffs<f64>,
+                       mb: (C, C, C, C, C),
+                       sigma: f64| {
+            let s2 = C::new(-2.0 * sigma * sigma, 0.0);
+            let dk = (a.chi_o - b.chi_o) * k0sq / (ma.0 + mb.0);
+            let r_s = dk / (ma.0 + mb.0) * (s2 * ma.0 * mb.0).exp();
+            let num = (a.chi_e - b.chi_e) * k0sq + ma.3 * mb.4 - mb.3 * ma.4;
+            let dz = num / ((one + ma.4) * (one + mb.4) * (ma.2 + mb.2));
+            let r_p = dz / (ma.2 + mb.2) * (s2 * ma.1 * mb.1).exp();
+            (r_s, r_p)
+        };
+        let mut below = modes(&layers[n - 1]);
+        let above = modes(&layers[n - 2]);
+        let (mut x_s, mut x_p) = fresnel(
+            &layers[n - 2],
+            above,
+            &layers[n - 1],
+            below,
+            layers[n - 1].sigma,
+        );
+        below = above;
+        for j in (1..n - 1).rev() {
+            let above = modes(&layers[j - 1]);
+            let (r_s, r_p) = fresnel(&layers[j - 1], above, &layers[j], below, layers[j].sigma);
+            let d = C::new(layers[j].thickness, 0.0);
+            let ph_s = (two_i * below.0 * d).exp();
+            let ph_p = (two_i * below.1 * d).exp();
+            x_s = (r_s + x_s * ph_s) / (one + r_s * x_s * ph_s);
+            x_p = (r_p + x_p * ph_p) / (one + r_p * x_p * ph_p);
+            below = above;
+        }
+        [x_p.norm_sqr().min(1.0), x_s.norm_sqr().min(1.0)]
+    }
+
+    #[test]
+    fn hoisted_matches_previous_kernel() {
+        // SplitMix64 draws in the ranges of `bench/reference.py::seeded_problem`.
+        let mut state = 0x5EED_u64;
+        let mut uniform = |lo: f64, hi: f64| {
+            state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = state;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            z ^= z >> 31;
+            lo + (hi - lo) * ((z >> 11) as f64 / (1u64 << 53) as f64)
+        };
+        let chi = |n: Complex<f64>| (n * -2.0).conj();
+        let n_layers = 14;
+        let mut stack = vec![LayerCoeffs {
+            chi_o: Complex::new(0.0, 0.0),
+            chi_e: Complex::new(0.0, 0.0),
+            thickness: 0.0,
+            sigma: 0.0,
+        }];
+        for j in 1..n_layers {
+            let n_o = Complex::new(uniform(1e-4, 5e-3), uniform(1e-5, 3e-3));
+            let mut n_e = Complex::new(uniform(1e-4, 5e-3), uniform(1e-5, 3e-3));
+            let backing = j == n_layers - 1;
+            if backing {
+                n_e = n_o;
+            }
+            stack.push(LayerCoeffs {
+                chi_o: chi(n_o),
+                chi_e: chi(n_e),
+                thickness: if backing { 0.0 } else { uniform(10.0, 200.0) },
+                sigma: uniform(0.0, 5.0),
+            });
+        }
+        let k0 = refloxide_core::wavenumber(uniform(250.0, 290.0));
+        let q: Vec<f64> = (0..64).map(|i| 0.005 + 0.245 * i as f64 / 63.0).collect();
+        for &qi in &q {
+            let want = legacy_recursive(qi, k0, &stack);
+            let rec = solve_point_recursive(qi, k0, &stack);
+            let hoisted = solve_point_hoisted(qi, k0, &hoist_layers(k0, &stack));
+            let flat = solve_flat_recursive(&[qi], &[k0], &stack, n_layers, false).unwrap()[0];
+            for (c, got) in [rec[0][0], rec[1][1]].into_iter().enumerate() {
+                let rel = ((got - want[c]) / want[c]).abs();
+                assert!(rel < 1e-10, "q={qi} channel {c}: rel err {rel:e}");
+                assert_eq!(hoisted[c], got, "q={qi} channel {c}: hoisted");
+                assert_eq!(flat[c], got, "q={qi} channel {c}: flat");
+            }
         }
     }
 }

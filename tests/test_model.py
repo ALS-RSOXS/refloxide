@@ -11,9 +11,9 @@ from refloxide.pxr.plugin.structure import SLD, MaterialSLD
 
 
 def _structure():
-    vac = SLD(1.0, symmetry="iso", name="vac")
+    vac = SLD(0.0, symmetry="iso", name="vac")
     film = SLD(
-        np.array([1.0 - 0.01 - 0.001j, 1.0 - 0.01 - 0.001j, 1.0 - 0.02 - 0.002j]),
+        np.array([0.01 + 0.001j, 0.01 + 0.001j, 0.02 + 0.002j]),
         symmetry="uni",
         name="film",
     )

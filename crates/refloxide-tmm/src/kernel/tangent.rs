@@ -16,7 +16,7 @@ use std::ops::{Add, Div, Mul, Neg, Sub};
 
 use num_complex::Complex;
 
-use super::{LayerCoeffs, Real};
+use super::{csqrt, LayerCoeffs, Real};
 
 /// Complex dual number `v + eps t` with `eps^2 = 0`.
 #[derive(Debug, Clone, Copy)]
@@ -38,8 +38,9 @@ impl<T: Real> Dual<T> {
         Self::constant(Complex::new(v, T::zero()))
     }
 
+    /// Root by [`csqrt`] (lossless media take the decaying branch), `ds = dv / 2s`.
     fn sqrt(self) -> Self {
-        let s = self.v.sqrt();
+        let s = csqrt(self.v);
         Self::new(s, self.t / (s * T::lit(2.0)))
     }
 
@@ -115,28 +116,30 @@ fn modes<T: Real>(l: &LayerCoeffs<T>, dl: &LayerCoeffs<T>, k0sq: T, neg_kzv2: Du
     let one_nu = one + (chi_e - chi_o) / e_o;
     let x_e = chi_e.scale(k0sq) - neg_kzv2;
     let k_o = (chi_o.scale(k0sq) - neg_kzv2).sqrt();
-    let k_e = (one_nu * x_e).sqrt() / one_nu;
+    let k_e = (one_nu * x_e).sqrt() * (one / one_nu);
     Modes {
         chi_o,
         chi_e,
         k_o,
         k_e,
-        z: k_e / e_o,
+        z: k_e * (one / e_o),
         x_e,
         pi: chi_o + chi_e + chi_o * chi_e,
     }
 }
 
+/// Interface coefficients in the operation order of the hoisted value kernel
+/// (`super::recurse`), so the value part rounds identically.
 fn fresnel<T: Real>(a: &Modes<T>, b: &Modes<T>, sigma: Dual<T>, k0sq: T) -> (Dual<T>, Dual<T>) {
     let one = Dual::real(T::one());
     let s2 = (sigma * sigma).scale(T::lit(-2.0));
-    let sum_k = a.k_o + b.k_o;
-    let dk = (a.chi_o - b.chi_o).scale(k0sq) / sum_k;
-    let r_s = dk / sum_k * (s2 * a.k_o * b.k_o).exp();
+    let inv_k = one / (a.k_o + b.k_o);
+    let d_o = (a.chi_o - b.chi_o).scale(k0sq);
+    let r_s = d_o * inv_k * inv_k * (a.k_o * b.k_o * s2).exp();
     let num = (a.chi_e - b.chi_e).scale(k0sq) + a.x_e * b.pi - b.x_e * a.pi;
-    let sum_z = a.z + b.z;
-    let dz = num / ((one + a.pi) * (one + b.pi) * sum_z);
-    let r_p = dz / sum_z * (s2 * a.k_e * b.k_e).exp();
+    let inv_pp = one / ((one + a.pi) * (one + b.pi));
+    let inv_z = one / (a.z + b.z);
+    let r_p = num * inv_pp * inv_z * inv_z * (a.k_e * b.k_e * s2).exp();
     (r_s, r_p)
 }
 
@@ -263,6 +266,42 @@ mod tests {
                     rel < 1e-5,
                     "q={q} channel {c}: jvp {} fd {fd} rel {rel:e}",
                     dr[c]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn lossless_backing_tangent_takes_decaying_root() {
+        let k0 = refloxide_core::wavenumber(270.0);
+        let iso = |chi: Complex<f64>, d: f64| LayerCoeffs {
+            chi_o: chi,
+            chi_e: chi,
+            thickness: d,
+            sigma: 0.0,
+        };
+        let film = (Complex::new(3e-3, 1e-3) * -2.0).conj();
+        let stack = |backing_im: f64| {
+            [
+                iso(Complex::new(0.0, 0.0), 0.0),
+                iso(film, 100.0),
+                iso(Complex::new(-4e-3, backing_im), 0.0),
+            ]
+        };
+        let zero = iso(Complex::new(0.0, 0.0), 0.0);
+        // Unit step in the backing's `chi_o.im` only.
+        let mut dl = [zero; 3];
+        dl[2].chi_o = Complex::new(0.0, 1.0);
+        for q in [0.008, 0.012, 0.016] {
+            let (_, d_zero) = solve_point_recursive_jvp(q, 0.0, k0, &stack(-0.0), &dl);
+            let (_, d_tiny) = solve_point_recursive_jvp(q, 0.0, k0, &stack(2.0 * 1e-12), &dl);
+            for c in 0..2 {
+                let rel = ((d_zero[c] - d_tiny[c]) / d_tiny[c]).abs();
+                assert!(
+                    rel < 1e-4,
+                    "q={q} channel {c}: d at -0 {} vs beta=1e-12 {} rel {rel:e}",
+                    d_zero[c],
+                    d_tiny[c]
                 );
             }
         }

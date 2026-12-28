@@ -18,7 +18,9 @@ pub mod real;
 pub mod validate;
 
 pub use error::{RefloxideError, Result};
-pub use layer::{layer_coeffs, wavenumber, Layer, LayerCoeffs, HC_EV_ANGSTROM};
+pub use layer::{
+    berreman_susceptibility, layer_coeffs, wavenumber, Layer, LayerCoeffs, HC_EV_ANGSTROM,
+};
 pub use output::{PointsJvpOutput, PointsTangents, UniaxialBatchOutput, UniaxialOutput};
 pub use real::Real;
 pub use validate::{jvp_coeffs, validate_batch, validate_points};

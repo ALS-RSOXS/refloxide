@@ -96,6 +96,6 @@ pub fn layer_coeffs(layers: &[Layer], tensor: &[Matrix3<C>]) -> Vec<LayerCoeffs<
 }
 
 /// Diagonal susceptibility `eps - 1 = conj(-2 t)` of `eps = conj(I - 2 t)`.
-fn berreman_susceptibility(t: C) -> C {
+pub fn berreman_susceptibility(t: C) -> C {
     (t * C::new(-2.0, 0.0)).conj()
 }

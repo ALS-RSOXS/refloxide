@@ -11,7 +11,7 @@ use nalgebra::Matrix3;
 use num_complex::Complex;
 use rayon::prelude::*;
 
-use crate::kernel::{self, LayerCoeffs};
+use crate::kernel::{self, LayerCoeffs, LayerGrad};
 use refloxide_core::error::{RefloxideError, Result};
 use refloxide_core::HC_EV_ANGSTROM;
 pub use refloxide_core::{
@@ -24,6 +24,12 @@ type C = Complex<f64>;
 
 /// Polarized 2x2 reflectance and transmission blocks for one q-point.
 type PolBlock = ([[f64; 2]; 2], [[C; 2]; 2]);
+
+/// `([R_pp, R_ss], dL/dq)` for one point of the reverse pass.
+type PointVjp = ([f64; 2], f64);
+
+/// One stack's gradient rows: slab columns and tensors.
+type StackGrad = (Vec<[f64; 4]>, Vec<Matrix3<C>>);
 
 /// Computes polarized reflectance and transmission for a uniaxial multilayer.
 ///
@@ -128,8 +134,11 @@ pub fn uniaxial_reflectance(
         return Err(RefloxideError::InvalidEnergy(energy_ev));
     }
     let k0 = wavenumber(energy_ev);
-    let coeffs = layer_coeffs(layers, tensor);
-    let solve = |&qi: &f64| kernel::solve_point_recursive(qi, k0, &coeffs);
+    let hoisted = kernel::hoist_layers(k0, &layer_coeffs(layers, tensor));
+    let solve = |&qi: &f64| {
+        let [r_pp, r_ss] = kernel::solve_point_hoisted(qi, k0, &hoisted);
+        [[r_pp, 0.0], [0.0, r_ss]]
+    };
     Ok(if parallel {
         q.par_iter().map(solve).collect()
     } else {
@@ -306,16 +315,7 @@ pub fn uniaxial_reflectivity_points_jvp(
         (0..total).map(solve).collect()
     };
     let refl = if n_dirs == 0 {
-        (0..n_points)
-            .map(|i| {
-                let r = crate::kernel::solve_point_recursive(
-                    q[i],
-                    k0[stack_of[i]],
-                    &coeffs[stack_of[i]],
-                );
-                [r[0][0], r[1][1]]
-            })
-            .collect()
+        reflectance_by_stack(q, stack_of, &coeffs, &k0, parallel)
     } else {
         solved[..n_points].iter().map(|(r, _)| *r).collect()
     };
@@ -323,6 +323,240 @@ pub fn uniaxial_reflectivity_points_jvp(
         refl,
         jac: solved.into_iter().map(|(_, d)| d).collect(),
     })
+}
+
+/// `[R_pp, R_ss]` per point, in input order, hoisting each stack once.
+///
+/// Points are grouped by stack (stable, so each group keeps input order);
+/// each stack's records live only while its group is solved. Stacks run in
+/// parallel and so do the points of each stack.
+fn reflectance_by_stack(
+    q: &[f64],
+    stack_of: &[usize],
+    coeffs: &[Vec<LayerCoeffs<f64>>],
+    k0: &[f64],
+    parallel: bool,
+) -> Vec<[f64; 2]> {
+    let n_stacks = coeffs.len();
+    let (start, order) = group_by_stack(stack_of, n_stacks);
+    let q_sorted: Vec<f64> = order.iter().map(|&i| q[i]).collect();
+    let mut sorted = vec![[0.0; 2]; q.len()];
+    let mut groups = Vec::with_capacity(n_stacks);
+    let mut rest = sorted.as_mut_slice();
+    for s in 0..n_stacks {
+        let (head, tail) = rest.split_at_mut(start[s + 1] - start[s]);
+        groups.push((s, head));
+        rest = tail;
+    }
+    let solve = |(s, out): (usize, &mut [[f64; 2]])| {
+        let qs = &q_sorted[start[s]..start[s + 1]];
+        kernel::solve_stack_hoisted(qs, k0[s], &coeffs[s], out, parallel);
+    };
+    if parallel {
+        groups.into_par_iter().for_each(solve);
+    } else {
+        groups.into_iter().for_each(solve);
+    }
+    let mut refl = vec![[0.0; 2]; q.len()];
+    for (k, &i) in order.iter().enumerate() {
+        refl[i] = sorted[k];
+    }
+    refl
+}
+
+/// Stable grouping of points by stack.
+///
+/// Returns `(start, order)`: the points of stack `s` are
+/// `order[start[s]..start[s + 1]]`, in input order.
+fn group_by_stack(stack_of: &[usize], n_stacks: usize) -> (Vec<usize>, Vec<usize>) {
+    let mut start = vec![0usize; n_stacks + 1];
+    for &si in stack_of {
+        start[si + 1] += 1;
+    }
+    for s in 0..n_stacks {
+        start[s + 1] += start[s];
+    }
+    let mut order = vec![0usize; stack_of.len()];
+    let mut next = start.clone();
+    for (i, &si) in stack_of.iter().enumerate() {
+        order[next[si]] = i;
+        next[si] += 1;
+    }
+    (start, order)
+}
+
+/// Reflectance and the gradient of a weighted sum of it, for `(q, stack)` points.
+///
+/// Returned by [`uniaxial_reflectivity_points_vjp`]. The gradient is that
+/// of `L = sum_i (w_i[0] R_pp,i + w_i[1] R_ss,i)`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PointsVjpOutput {
+    /// `[R_pp, R_ss]` per point, in input order.
+    pub refl: Vec<[f64; 2]>,
+    /// `dL/dq` per point, in input order; zero where `|q / 2| > k0`.
+    pub grad_q: Vec<f64>,
+    /// `(n_stacks, n_layers)` rows `[dL/dthickness, 0, 0, dL/dsigma]` in the
+    /// column order of [`Layer`]; zero for the fronting, for the backing's
+    /// thickness, and for stacks without points.
+    pub grad_layers: Vec<Vec<[f64; 4]>>,
+    /// `(n_stacks, n_layers)` tensor gradients `dL/dRe + i dL/dIm` in entries
+    /// `[0, 0]` and `[2, 2]` (the entries the packing reads); zero elsewhere.
+    pub grad_tensor: Vec<Vec<Matrix3<C>>>,
+}
+
+/// Reflectance and the gradient of a weighted sum of it, for `(q, stack)` points.
+///
+/// Reverse-mode counterpart of [`uniaxial_reflectivity_points_jvp`]: one
+/// call returns the full gradient of
+/// `L = sum_i (weights[i][0] R_pp,i + weights[i][1] R_ss,i)` with respect to
+/// `q`, the slab rows and the tensors, at about twice the cost of the
+/// values (see [`crate::kernel::solve_point_recursive_vjp`]).
+///
+/// Points are grouped by stack. Each stack's task owns that stack's
+/// gradient rows; with `parallel`, its points are further split into chunks
+/// that each accumulate into their own rows and are summed at the end, so a
+/// single stack with many points still uses every core. Scratch is one
+/// buffer of two complex numbers per row for each chunk.
+///
+/// # Parameters
+/// - `q`, `stack_of`, `layers`, `tensor`, `energies_ev`: as in
+///   [`uniaxial_reflectivity_points`].
+/// - `weights`: `[w_pp, w_ss]` per point, same length as `q`.
+/// - `parallel`: distribute stacks and their points across rayon.
+///
+/// # Returns
+/// [`PointsVjpOutput`]. With `chi = conj(-2 t)` for a tensor entry
+/// `t = delta + i beta`, the tensor gradient is `-4 dL/dchi`.
+///
+/// # Errors
+/// Shape and energy errors as for [`uniaxial_reflectivity_points`], plus
+/// [`RefloxideError::InvalidShape`] when `weights` and `q` differ in length.
+pub fn uniaxial_reflectivity_points_vjp(
+    q: &[f64],
+    stack_of: &[usize],
+    layers: &[Vec<Layer>],
+    tensor: &[Vec<Matrix3<C>>],
+    energies_ev: &[f64],
+    weights: &[[f64; 2]],
+    parallel: bool,
+) -> Result<PointsVjpOutput> {
+    validate_points(q, stack_of, layers, tensor, energies_ev)?;
+    if weights.len() != q.len() {
+        return Err(RefloxideError::InvalidShape(format!(
+            "weights length {} must match q length {}",
+            weights.len(),
+            q.len()
+        )));
+    }
+    let n_stacks = layers.len();
+    let (start, order) = group_by_stack(stack_of, n_stacks);
+    let q_sorted: Vec<f64> = order.iter().map(|&i| q[i]).collect();
+    let w_sorted: Vec<[f64; 2]> = order.iter().map(|&i| weights[i]).collect();
+    let mut sorted: Vec<PointVjp> = vec![([0.0; 2], 0.0); q.len()];
+    let mut groups = Vec::with_capacity(n_stacks);
+    let mut rest = sorted.as_mut_slice();
+    for s in 0..n_stacks {
+        let (head, tail) = rest.split_at_mut(start[s + 1] - start[s]);
+        groups.push((s, head));
+        rest = tail;
+    }
+    let solve = |(s, out): (usize, &mut [PointVjp])| {
+        let coeffs = layer_coeffs(&layers[s], &tensor[s]);
+        let span = start[s]..start[s + 1];
+        let grad = stack_vjp(
+            &q_sorted[span.clone()],
+            &w_sorted[span],
+            wavenumber(energies_ev[s]),
+            &coeffs,
+            out,
+            parallel,
+        );
+        pack_stack_grad(&grad)
+    };
+    let rows: Vec<StackGrad> = if parallel {
+        groups.into_par_iter().map(solve).collect()
+    } else {
+        groups.into_iter().map(solve).collect()
+    };
+    let (grad_layers, grad_tensor) = rows.into_iter().unzip();
+    let mut refl = vec![[0.0; 2]; q.len()];
+    let mut grad_q = vec![0.0; q.len()];
+    for (k, &i) in order.iter().enumerate() {
+        (refl[i], grad_q[i]) = sorted[k];
+    }
+    Ok(PointsVjpOutput {
+        refl,
+        grad_q,
+        grad_layers,
+        grad_tensor,
+    })
+}
+
+/// Reverse pass over the points of one stack; returns the summed layer gradient.
+///
+/// `out[i]` receives `([R_pp, R_ss], dL/dq)` at `q[i]`. With `parallel`,
+/// rayon splits the points into chunks, each folding into its own
+/// accumulator and scratch, and the chunk accumulators are summed.
+fn stack_vjp(
+    q: &[f64],
+    weights: &[[f64; 2]],
+    k0: f64,
+    coeffs: &[LayerCoeffs<f64>],
+    out: &mut [PointVjp],
+    parallel: bool,
+) -> Vec<LayerGrad<f64>> {
+    let n = coeffs.len();
+    type Acc = (Vec<LayerGrad<f64>>, Vec<[C; 2]>);
+    let fresh = || -> Acc { (vec![LayerGrad::default(); n], Vec::new()) };
+    let step = |(mut grad, mut scratch): Acc,
+                (o, (&qi, &wi)): (&mut PointVjp, (&f64, &[f64; 2]))| {
+        *o = kernel::solve_point_recursive_vjp(qi, k0, coeffs, wi, &mut scratch, &mut grad);
+        (grad, scratch)
+    };
+    if parallel {
+        out.par_iter_mut()
+            .zip(q.par_iter().zip(weights))
+            .fold(fresh, step)
+            .map(|(grad, _)| grad)
+            .reduce_with(|mut a, b| {
+                for (x, y) in a.iter_mut().zip(&b) {
+                    x.chi_o += y.chi_o;
+                    x.chi_e += y.chi_e;
+                    x.thickness += y.thickness;
+                    x.sigma += y.sigma;
+                }
+                a
+            })
+            .unwrap_or_else(|| vec![LayerGrad::default(); n])
+    } else {
+        out.iter_mut()
+            .zip(q.iter().zip(weights))
+            .fold(fresh(), step)
+            .0
+    }
+}
+
+/// Kernel gradient rows to `[dL/dd, 0, 0, dL/dsigma]` and tensor gradients.
+///
+/// `chi = conj(-2 t)` gives `dL/dRe t + i dL/dIm t = -4 chi_bar`.
+fn pack_stack_grad(grad: &[LayerGrad<f64>]) -> StackGrad {
+    let n = grad.len();
+    let mut layer_rows = Vec::with_capacity(n);
+    let mut tensor_rows = Vec::with_capacity(n);
+    for (j, g) in grad.iter().enumerate() {
+        let thickness = if j == 0 || j + 1 == n {
+            0.0
+        } else {
+            g.thickness
+        };
+        let sigma = if j == 0 { 0.0 } else { g.sigma };
+        layer_rows.push([thickness, 0.0, 0.0, sigma]);
+        let mut m = Matrix3::<C>::zeros();
+        m[(0, 0)] = g.chi_o * -4.0;
+        m[(2, 2)] = g.chi_e * -4.0;
+        tensor_rows.push(m);
+    }
+    (layer_rows, tensor_rows)
 }
 
 fn annotate(err: RefloxideError, q_index: usize) -> RefloxideError {

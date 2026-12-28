@@ -6,9 +6,9 @@
 
 use nalgebra::Matrix3;
 use num_complex::Complex;
-use numpy::ndarray::{Array2, Array3, Array4};
+use numpy::ndarray::{Array1, Array2, Array3, Array4};
 use numpy::{
-    IntoPyArray, PyArray2, PyArray3, PyArray4, PyReadonlyArray1, PyReadonlyArray2,
+    IntoPyArray, PyArray1, PyArray2, PyArray3, PyArray4, PyReadonlyArray1, PyReadonlyArray2,
     PyReadonlyArray3, PyReadonlyArray4, PyReadonlyArrayDyn,
 };
 use pyo3::prelude::*;
@@ -56,6 +56,13 @@ type UniaxialBatchPyArrays<'py> = (Bound<'py, PyArray4<f64>>, Bound<'py, PyArray
 type PointsJvpPyArrays<'py> = (Bound<'py, PyArray2<f64>>, Bound<'py, PyArray3<f64>>);
 
 type PeakSumPyArrays<'py> = (Bound<'py, PyArray2<C>>, Bound<'py, PyArray2<C>>);
+
+type PointsVjpPyArrays<'py> = (
+    Bound<'py, PyArray2<f64>>,
+    Bound<'py, PyArray1<f64>>,
+    Bound<'py, PyArray3<f64>>,
+    Bound<'py, PyArray4<C>>,
+);
 
 type UnpackedInputs = (Vec<f64>, Vec<Layer>, Vec<Matrix3<C>>);
 
@@ -167,7 +174,49 @@ fn uniaxial_reflectivity_points<'py>(
     parallel: bool,
     device: &str,
 ) -> PyResult<UniaxialPyArrays<'py>> {
-    let use_gpu = parse_device(device)?;
+    if parse_device(device)? {
+        let inputs = gpu_point_inputs(&q, &stack_index, &layers, &tensor, &energies_ev)?;
+        let n_points = inputs.q.len();
+        // Same arrays as `refloxide_gpu::uniaxial_reflectivity_points`
+        // packed by `pack_uniaxial_output`: zero cross terms, NaN
+        // transmission. The output buffers are filled on a second thread
+        // while the device runs.
+        let (out, mut refl, tran) = py.detach(|| {
+            std::thread::scope(|scope| {
+                let fill = scope.spawn(|| {
+                    (
+                        vec![0.0f64; 4 * n_points],
+                        Array3::<C>::from_elem((n_points, 2, 2), C::new(f64::NAN, f64::NAN)),
+                    )
+                });
+                let out = if n_points == 0 {
+                    Ok(Vec::new())
+                } else {
+                    refloxide_gpu::shared_context().and_then(|ctx| {
+                        ctx.reflectivity_points(
+                            &inputs.q,
+                            &inputs.stack_of,
+                            &inputs.k0,
+                            &inputs.records,
+                            inputs.n_layers,
+                        )
+                    })
+                };
+                let (refl, tran) = fill.join().map_err(|_| {
+                    pyo3::exceptions::PyRuntimeError::new_err("output allocation failed")
+                })?;
+                Ok::<_, PyErr>((out.map_err(to_pyerr)?, refl, tran))
+            })
+        })?;
+        drop(inputs);
+        for (cell, r) in refl.as_chunks_mut::<4>().0.iter_mut().zip(&out) {
+            cell[0] = f64::from(r[0]);
+            cell[3] = f64::from(r[1]);
+        }
+        let refl = Array3::from_shape_vec((n_points, 2, 2), refl)
+            .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(e.to_string()))?;
+        return Ok((refl.into_pyarray(py), tran.into_pyarray(py)));
+    }
     let (q_vec, layers_rust, tensor_rust, energies_rust) =
         unpack_batch_inputs(&q, &layers, &tensor, &energies_ev).map_err(to_pyerr)?;
     let stack_of = stack_index
@@ -181,37 +230,60 @@ fn uniaxial_reflectivity_points<'py>(
 
     let out = py
         .detach(|| {
-            if use_gpu {
-                gpu_points(
-                    &q_vec,
-                    &stack_of,
-                    &layers_rust,
-                    &tensor_rust,
-                    &energies_rust,
-                )
-            } else {
-                refloxide_tmm::uniaxial::uniaxial_reflectivity_points(
-                    &q_vec,
-                    &stack_of,
-                    &layers_rust,
-                    &tensor_rust,
-                    &energies_rust,
-                    parallel,
-                )
-            }
+            refloxide_tmm::uniaxial::uniaxial_reflectivity_points(
+                &q_vec,
+                &stack_of,
+                &layers_rust,
+                &tensor_rust,
+                &energies_rust,
+                parallel,
+            )
         })
         .map_err(to_pyerr)?;
     pack_uniaxial_output(py, &out)
 }
 
-fn gpu_points(
-    q: &[f64],
-    stack_of: &[usize],
-    layers: &[Vec<Layer>],
-    tensor: &[Vec<Matrix3<C>>],
-    energies_ev: &[f64],
-) -> Result<refloxide_tmm::uniaxial::UniaxialOutput> {
-    refloxide_gpu::uniaxial_reflectivity_points(q, stack_of, layers, tensor, energies_ev)
+/// Validates point inputs and narrows them for the GPU in one pass.
+///
+/// Applies the array-shape checks of `unpack_batch_inputs` and the
+/// binding's non-negative `stack_index` rule, then hands the numpy views to
+/// [`refloxide_gpu::PointInputsF32::new`] (the checks of
+/// [`refloxide_core::validate_points`] and the record packing), without
+/// the per-stack `Vec<Layer>` and `Matrix3` copies of the CPU entries.
+fn gpu_point_inputs(
+    q: &PyReadonlyArray1<'_, f64>,
+    stack_index: &PyReadonlyArray1<'_, i64>,
+    layers: &PyReadonlyArray3<'_, f64>,
+    tensor: &PyReadonlyArray4<'_, C>,
+    energies_ev: &PyReadonlyArray1<'_, f64>,
+) -> PyResult<refloxide_gpu::PointInputsF32> {
+    let layers_view = layers.as_array();
+    let tensor_view = tensor.as_array();
+    let energies = energies_ev.as_array();
+    check_batch_shapes(&layers_view, &tensor_view, energies.len()).map_err(to_pyerr)?;
+    let stacks = stack_index.as_array();
+    if stacks.iter().any(|&s| s < 0) {
+        return Err(pyo3::exceptions::PyValueError::new_err(
+            "stack_index entries must be non-negative",
+        ));
+    }
+    let energies_vec: Vec<f64> = energies.iter().copied().collect();
+    let rows = layers_view
+        .rows()
+        .into_iter()
+        .zip(tensor_view.slice(numpy::ndarray::s![.., .., 0, 0]))
+        .zip(tensor_view.slice(numpy::ndarray::s![.., .., 2, 2]))
+        .map(|((row, &t_xx), &t_zz)| (row[0], row[3], t_xx, t_zz));
+    refloxide_gpu::PointInputsF32::new(
+        q.as_array().iter().copied(),
+        // Non-negative, so the cast is exact on 64-bit targets; indices
+        // past the stack count are reported as given.
+        stacks.iter().map(|&s| s as usize),
+        rows,
+        layers_view.shape()[1],
+        &energies_vec,
+    )
+    .map_err(to_pyerr)
 }
 
 /// Reflectance and Jacobian-vector products for independent `(q, stack)` points.
@@ -286,6 +358,105 @@ fn uniaxial_reflectivity_points_jvp<'py>(
         jac[[k, i, 1]] = d[1];
     }
     Ok((refl.into_pyarray(py), jac.into_pyarray(py)))
+}
+
+/// Reflectance and the full gradient of a weighted sum of it, for `(q, stack)` points.
+///
+/// See [`refloxide_tmm::uniaxial::uniaxial_reflectivity_points_vjp`].
+/// `weights` has shape `(n_points, 2)` (`[w_pp, w_ss]` per point). Returns
+/// `(refl, grad_q, grad_layers, grad_tensor)` shaped `(n_points, 2)`,
+/// `(n_points,)`, `(n_stacks, N, 4)` and `(n_stacks, N, 3, 3)` (complex,
+/// `dL/dRe + i dL/dIm`).
+///
+/// `device="gpu"` runs the `f32` reverse shader
+/// ([`refloxide_gpu::uniaxial_reflectivity_points_vjp`]) and returns `f64`
+/// arrays of the same shapes; `parallel` is ignored on the GPU.
+#[pyfunction]
+#[pyo3(signature = (q, stack_index, layers, tensor, energies_ev, weights, parallel = true, device = "cpu"))]
+#[allow(clippy::too_many_arguments)]
+fn uniaxial_reflectivity_points_vjp<'py>(
+    py: Python<'py>,
+    q: PyReadonlyArray1<'py, f64>,
+    stack_index: PyReadonlyArray1<'py, i64>,
+    layers: PyReadonlyArray3<'py, f64>,
+    tensor: PyReadonlyArray4<'py, C>,
+    energies_ev: PyReadonlyArray1<'py, f64>,
+    weights: PyReadonlyArray2<'py, f64>,
+    parallel: bool,
+    device: &str,
+) -> PyResult<PointsVjpPyArrays<'py>> {
+    let use_gpu = parse_device(device)?;
+    let (q_vec, layers_rust, tensor_rust, energies_rust) =
+        unpack_batch_inputs(&q, &layers, &tensor, &energies_ev).map_err(to_pyerr)?;
+    let stack_of = stack_index
+        .as_array()
+        .iter()
+        .map(|&s| usize::try_from(s))
+        .collect::<std::result::Result<Vec<usize>, _>>()
+        .map_err(|_| {
+            pyo3::exceptions::PyValueError::new_err("stack_index entries must be non-negative")
+        })?;
+    let w_view = weights.as_array();
+    if w_view.shape() != [q_vec.len(), 2] {
+        return Err(to_pyerr(RefloxideError::InvalidShape(format!(
+            "weights must have shape (n_points, 2) = ({}, 2), got {:?}",
+            q_vec.len(),
+            w_view.shape()
+        ))));
+    }
+    let weights_rust: Vec<[f64; 2]> = w_view.rows().into_iter().map(|r| [r[0], r[1]]).collect();
+    let (n_stacks, n_layers) = (layers_rust.len(), layers.as_array().shape()[1]);
+
+    let out = py
+        .detach(|| {
+            if use_gpu {
+                refloxide_gpu::uniaxial_reflectivity_points_vjp(
+                    &q_vec,
+                    &stack_of,
+                    &layers_rust,
+                    &tensor_rust,
+                    &energies_rust,
+                    &weights_rust,
+                )
+            } else {
+                refloxide_tmm::uniaxial::uniaxial_reflectivity_points_vjp(
+                    &q_vec,
+                    &stack_of,
+                    &layers_rust,
+                    &tensor_rust,
+                    &energies_rust,
+                    &weights_rust,
+                    parallel,
+                )
+            }
+        })
+        .map_err(to_pyerr)?;
+    let n_points = q_vec.len();
+    let mut refl = Array2::<f64>::zeros((n_points, 2));
+    for (i, r) in out.refl.iter().enumerate() {
+        refl[[i, 0]] = r[0];
+        refl[[i, 1]] = r[1];
+    }
+    let mut grad_layers = Array3::<f64>::zeros((n_stacks, n_layers, 4));
+    let mut grad_tensor = Array4::<C>::zeros((n_stacks, n_layers, 3, 3));
+    for (si, (lrows, trows)) in out.grad_layers.iter().zip(&out.grad_tensor).enumerate() {
+        for (li, (lrow, m)) in lrows.iter().zip(trows).enumerate() {
+            for c in 0..4 {
+                grad_layers[[si, li, c]] = lrow[c];
+            }
+            for r in 0..3 {
+                for c in 0..3 {
+                    grad_tensor[[si, li, r, c]] = m[(r, c)];
+                }
+            }
+        }
+    }
+    Ok((
+        refl.into_pyarray(py),
+        Array1::from_vec(out.grad_q).into_pyarray(py),
+        grad_layers.into_pyarray(py),
+        grad_tensor.into_pyarray(py),
+    ))
 }
 
 /// Validates tangent shapes against the value stacks and copies them.
@@ -388,6 +559,34 @@ fn gpu_batch(
     refloxide_gpu::uniaxial_reflectivity_batch(q, layers, tensor, energies_ev)
 }
 
+/// Checks `layers` `(n_E, N, 4)`, `tensor` `(n_E, N, 3, 3)` and the
+/// energy count against each other.
+fn check_batch_shapes(
+    layers: &numpy::ndarray::ArrayView3<'_, f64>,
+    tensor: &numpy::ndarray::ArrayView4<'_, C>,
+    n_energies: usize,
+) -> Result<()> {
+    let (n_e, nlayers) = (layers.shape()[0], layers.shape()[1]);
+    if layers.shape()[2] != 4 {
+        return Err(RefloxideError::InvalidShape(format!(
+            "layers must have shape (n_E, N, 4), got {:?}",
+            layers.shape()
+        )));
+    }
+    if tensor.shape() != [n_e, nlayers, 3, 3] {
+        return Err(RefloxideError::InvalidShape(format!(
+            "tensor must have shape (n_E, N, 3, 3), got {:?}",
+            tensor.shape()
+        )));
+    }
+    if n_energies != n_e {
+        return Err(RefloxideError::InvalidShape(format!(
+            "energies_ev length {n_energies} must match layers batch {n_e}"
+        )));
+    }
+    Ok(())
+}
+
 /// Validates batch input shapes and copies them into owned Rust buffers.
 fn unpack_batch_inputs(
     q: &PyReadonlyArray1<'_, f64>,
@@ -397,27 +596,9 @@ fn unpack_batch_inputs(
 ) -> Result<UnpackedBatchInputs> {
     let layers_view = layers.as_array();
     let tensor_view = tensor.as_array();
-    let n_e = layers_view.shape()[0];
-    let nlayers = layers_view.shape()[1];
-    if layers_view.ndim() != 3 || layers_view.shape()[2] != 4 {
-        return Err(RefloxideError::InvalidShape(format!(
-            "layers must have shape (n_E, N, 4), got {:?}",
-            layers_view.shape()
-        )));
-    }
-    if tensor_view.shape() != [n_e, nlayers, 3, 3] {
-        return Err(RefloxideError::InvalidShape(format!(
-            "tensor must have shape (n_E, N, 3, 3), got {:?}",
-            tensor_view.shape()
-        )));
-    }
+    let (n_e, nlayers) = (layers_view.shape()[0], layers_view.shape()[1]);
     let energies_vec: Vec<f64> = energies_ev.as_array().iter().copied().collect();
-    if energies_vec.len() != n_e {
-        return Err(RefloxideError::InvalidShape(format!(
-            "energies_ev length {n} must match layers batch {n_e}",
-            n = energies_vec.len()
-        )));
-    }
+    check_batch_shapes(&layers_view, &tensor_view, energies_vec.len())?;
 
     let q_vec: Vec<f64> = q.as_array().iter().copied().collect();
     let mut layers_rust: Vec<Vec<Layer>> = Vec::with_capacity(n_e);
@@ -884,6 +1065,7 @@ pub fn rust(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(uniaxial_reflectivity_batch, m)?)?;
     m.add_function(wrap_pyfunction!(uniaxial_reflectivity_points, m)?)?;
     m.add_function(wrap_pyfunction!(uniaxial_reflectivity_points_jvp, m)?)?;
+    m.add_function(wrap_pyfunction!(uniaxial_reflectivity_points_vjp, m)?)?;
     m.add_function(wrap_pyfunction!(general_reflectivity, m)?)?;
     m.add_function(wrap_pyfunction!(bookended_uniaxial_reflectivity, m)?)?;
     m.add_function(wrap_pyfunction!(interp_ooc_linear, m)?)?;

@@ -14,6 +14,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Features
+
+- **tmm:** Add `uniaxial_reflectivity_points_vjp`, values plus the gradient of
+  a weighted reflectance sum with respect to `q`, thickness, roughness and the
+  `xx`/`zz` tensor entries in one reverse pass
+- **gpu:** Add the same reverse pass as a wgpu shader
+  (`device="gpu"`, float32), with no layer cap
+
+### Bug Fixes
+
+- **tmm:** A lossless layer (`beta` exactly 0) below its critical angle now
+  gives the decaying wave in the uniaxial recursion, the uniaxial 4x4 and
+  R-matrix kernels and the forward-mode derivative (JVP), matching wgpu and
+  the general 4x4 kernel
+
+### Performance
+
+- **tmm:** Uniaxial recursion about 2x faster (one square-root rule, layer
+  records hoisted out of the per-point loop)
+
 ## [0.3.0] - 2026-10-25
 
 ### Features

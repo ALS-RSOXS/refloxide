@@ -368,6 +368,65 @@ def uniaxial_reflectivity_points_jvp(
     """
     ...
 
+def uniaxial_reflectivity_points_vjp(
+    q: NDArray[np.float64],
+    stack_index: NDArray[np.int64],
+    layers: NDArray[np.float64],
+    tensor: NDArray[np.complex128],
+    energies_ev: NDArray[np.float64],
+    weights: NDArray[np.float64],
+    parallel: bool = True,
+    device: Literal["cpu", "gpu"] = "cpu",
+) -> tuple[
+    NDArray[np.float64],
+    NDArray[np.float64],
+    NDArray[np.float64],
+    NDArray[np.complex128],
+]:
+    """Reflectance and full gradient of a weighted sum of reflectance at ``(q, stack)``.
+
+    Reverse-mode counterpart of :func:`uniaxial_reflectivity_points_jvp`:
+    one call returns the gradient of
+    ``L = sum(weights[:, 0] * R_pp + weights[:, 1] * R_ss)`` with respect to
+    ``q``, ``layers`` and ``tensor``, at about twice the cost of the
+    reflectance alone.
+
+    Parameters
+    ----------
+    q, stack_index, layers, tensor, energies_ev
+        As in :func:`uniaxial_reflectivity_points`.
+    weights
+        ``[w_pp, w_ss]`` per point, shape ``(n_points, 2)``.
+    parallel
+        When ``True``, parallelize over stacks and their points on the CPU.
+    device
+        ``"cpu"`` (``float64``) or ``"gpu"`` (the ``float32`` reverse shader,
+        any depth; results returned as ``float64``).
+
+    Returns
+    -------
+    refl
+        ``[R_pp, R_ss]`` per point, shape ``(n_points, 2)``.
+    grad_q
+        ``dL/dq`` per point, shape ``(n_points,)``; zero where
+        ``|q / 2| > k0``.
+    grad_layers
+        ``dL/d layers``, shape ``(n_stacks, N, 4)``; only columns 0
+        (thickness) and 3 (sigma) are nonzero, and the fronting's thickness
+        and sigma and the backing's thickness are zero.
+    grad_tensor
+        ``dL/d Re + 1j dL/d Im`` of ``tensor``, shape ``(n_stacks, N, 3, 3)``;
+        only entries ``[0, 0]`` and ``[2, 2]`` are nonzero.
+
+    Raises
+    ------
+    ValueError
+        Malformed shapes (including ``weights``) or invalid energies.
+    RuntimeError
+        GPU unavailable.
+    """
+    ...
+
 def bookended_uniaxial_reflectivity(
     q: NDArray[np.float64],
     energy_ev: NDArray[np.float64],

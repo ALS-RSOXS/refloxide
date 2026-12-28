@@ -26,10 +26,11 @@ use num_complex::Complex;
 use wgpu::util::DeviceExt;
 
 use refloxide_core::{
-    jvp_coeffs, layer_coeffs, validate_batch, validate_points, wavenumber, Layer, LayerCoeffs,
-    PointsJvpOutput, PointsTangents, RefloxideError, Result, UniaxialBatchOutput, UniaxialOutput,
+    jvp_coeffs, validate_batch, validate_points, wavenumber, Layer, LayerCoeffs, PointsJvpOutput,
+    PointsTangents, RefloxideError, Result, UniaxialBatchOutput, UniaxialOutput,
 };
 use refloxide_tmm::kernel::GeneralLayer;
+use refloxide_tmm::uniaxial::PointsVjpOutput;
 
 const WORKGROUP_SIZE: u32 = 64;
 
@@ -116,6 +117,60 @@ struct GpuLayerDf64 {
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
+struct VjpParams {
+    n_blocks: u32,
+    n_layers: u32,
+    row_pitch: u32,
+    _pad: u32,
+}
+
+/// Points `[start, end)` of the stack-sorted point list, all on `stack`.
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct GpuBlock {
+    start: u32,
+    end: u32,
+    stack: u32,
+    k0: f32,
+}
+
+/// Bytes per dispatch of reverse-pass scratch, block gradient rows and their
+/// readback copy (`16 + 2 * 24` bytes per block and stack row). Buffers that
+/// live for the whole call are outside it: the per-point input, output and
+/// readback buffers (16 bytes per point each), the layer records (24 bytes
+/// per stack row) and the block list.
+const VJP_BUDGET_BYTES: u64 = 256 << 20;
+
+/// Most points one reverse-pass invocation evaluates.
+const VJP_MAX_BLOCK: usize = 32;
+
+/// Invocations the block size aims for before blocks grow past one point.
+const VJP_TARGET_THREADS: usize = 16_384;
+
+/// Bytes per stack row of reverse-pass scratch (two complex `f32`) and of a
+/// block gradient row (six `f32`).
+const VJP_SCRATCH_ROW: u64 = 16;
+const VJP_GRAD_ROW: u64 = 24;
+
+/// Reflectance and the gradient of a weighted sum of it, from the reverse shader.
+///
+/// Returned by [`GpuContext::reflectivity_points_vjp`]; the gradient is that
+/// of `L = sum_i (w_i[0] R_pp,i + w_i[1] R_ss,i)`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct GpuVjp {
+    /// `[R_pp, R_ss]` per point, in input order, each clamped to at most one.
+    pub refl: Vec<[f32; 2]>,
+    /// `dL/dq` per point, in input order; zero where `|q / 2| > k0`.
+    pub grad_q: Vec<f32>,
+    /// Row-major `(n_stacks, n_layers)` rows
+    /// `[chi_o_bar.re, chi_o_bar.im, chi_e_bar.re, chi_e_bar.im, dL/dd, dL/dsigma]`
+    /// with `chi_bar` the holomorphic adjoint of
+    /// [`refloxide_tmm::kernel::LayerGrad`]; zero for stacks without points.
+    pub grad_layers: Vec<[f32; 6]>,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
 struct JvpParams {
     n_points: u32,
     n_layers: u32,
@@ -133,6 +188,7 @@ pub struct GpuContext {
     jvp_pipeline: wgpu::ComputePipeline,
     df64_selftest_pipeline: wgpu::ComputePipeline,
     df64_pipeline: wgpu::ComputePipeline,
+    vjp_pipeline: wgpu::ComputePipeline,
     general_f32_pipeline: OnceLock<wgpu::ComputePipeline>,
     general_f64_pipeline: OnceLock<wgpu::ComputePipeline>,
     has_f64: bool,
@@ -243,6 +299,10 @@ impl GpuContext {
             "refloxide-recursive-df64",
             &[DF64_WGSL, include_str!("recursive_df64.wgsl")].concat(),
         );
+        let vjp_pipeline = compile(
+            "refloxide-recursive-vjp",
+            include_str!("recursive_vjp.wgsl"),
+        );
         Ok(Self {
             device,
             queue,
@@ -250,6 +310,7 @@ impl GpuContext {
             jvp_pipeline,
             df64_selftest_pipeline,
             df64_pipeline,
+            vjp_pipeline,
             general_f32_pipeline: OnceLock::new(),
             general_f64_pipeline: OnceLock::new(),
             has_f64,
@@ -436,6 +497,297 @@ impl GpuContext {
                 (7, bytemuck::cast_slice(dq)),
             ],
         )
+    }
+
+    /// Single-precision reflectance and the full gradient of its weighted sum.
+    ///
+    /// Shader port of [`refloxide_tmm::kernel::solve_point_recursive_vjp`]
+    /// with its conventions: no `q` gradient where `|q/2| > k0` (strict), none
+    /// through a reflectance clipped at `R > 1` (strict), and a zero adjoint
+    /// through a square root of exactly zero (`q = 0` stays finite).
+    ///
+    /// Points are ordered by stack (stable) and cut into blocks of
+    /// consecutive points on one stack; one invocation evaluates one block,
+    /// keeping its amplitudes in its own slice of a device scratch buffer
+    /// (two complex numbers per row, so there is no layer cap) and summing
+    /// the block's gradient rows into its own output slice. Blocks are
+    /// split across dispatches so that the scratch, block rows and their
+    /// readback copy of one dispatch stay under 256 MiB (64 bytes per block
+    /// and stack row) and under the device's storage-binding limit; the
+    /// per-point buffers (input, output, readback: 16 bytes per point each)
+    /// and the layer records are allocated once per call and are not part of
+    /// that budget. Buffers are reused between dispatches and each
+    /// dispatch's rows are summed per stack in `f64` on the host as they are
+    /// read back.
+    ///
+    /// # Parameters
+    /// - `q`, `stack_of`, `k0`, `layers`, `n_layers`: as in
+    ///   [`GpuContext::reflectivity_points`].
+    /// - `weights`: `[w_pp, w_ss]` per point, length `n_points`.
+    ///
+    /// # Returns
+    /// [`GpuVjp`]; per-point outputs in input order. Zero points return
+    /// empty per-point outputs and zero rows.
+    ///
+    /// # Errors
+    /// As for [`GpuContext::reflectivity_points`], plus
+    /// [`RefloxideError::InvalidShape`] when `weights` and `q` differ in
+    /// length or one stack row exceeds the device binding limit.
+    pub fn reflectivity_points_vjp(
+        &self,
+        q: &[f32],
+        stack_of: &[u32],
+        k0: &[f32],
+        layers: &[LayerCoeffs<f32>],
+        n_layers: usize,
+        weights: &[[f32; 2]],
+    ) -> Result<GpuVjp> {
+        check_points(q.len(), stack_of, k0.len(), layers.len(), n_layers)?;
+        if weights.len() != q.len() {
+            return Err(RefloxideError::InvalidShape(format!(
+                "weights length {} must match q length {}",
+                weights.len(),
+                q.len()
+            )));
+        }
+        let n_stacks = k0.len();
+        let n_points = q.len();
+        let row_len = n_layers * 6;
+        if n_points == 0 {
+            return Ok(GpuVjp {
+                refl: Vec::new(),
+                grad_q: Vec::new(),
+                grad_layers: vec![[0.0; 6]; n_stacks * n_layers],
+            });
+        }
+
+        // Stable counting sort of the points by stack.
+        let mut start = vec![0usize; n_stacks + 1];
+        for &s in stack_of {
+            start[s as usize + 1] += 1;
+        }
+        for s in 0..n_stacks {
+            start[s + 1] += start[s];
+        }
+        let mut order = vec![0u32; n_points];
+        let mut next = start.clone();
+        for (i, &s) in stack_of.iter().enumerate() {
+            order[next[s as usize]] = to_u32(i, "n_points")?;
+            next[s as usize] += 1;
+        }
+        drop(next);
+        let points: Vec<[f32; 4]> = order
+            .iter()
+            .map(|&i| {
+                let i = i as usize;
+                [q[i], weights[i][0], weights[i][1], 0.0]
+            })
+            .collect();
+
+        let block = n_points
+            .div_ceil(VJP_TARGET_THREADS)
+            .clamp(1, VJP_MAX_BLOCK);
+        let mut blocks = Vec::with_capacity(n_points.div_ceil(block) + n_stacks);
+        for s in 0..n_stacks {
+            let mut a = start[s];
+            while a < start[s + 1] {
+                let b = (a + block).min(start[s + 1]);
+                blocks.push(GpuBlock {
+                    start: to_u32(a, "n_points")?,
+                    end: to_u32(b, "n_points")?,
+                    stack: to_u32(s, "n_stacks")?,
+                    k0: k0[s],
+                });
+                a = b;
+            }
+        }
+
+        let max_binding = self.limits.max_storage_buffer_binding_size;
+        let n_layers_u64 = n_layers as u64;
+        let (scratch_row, grad_row) = (VJP_SCRATCH_ROW * n_layers_u64, VJP_GRAD_ROW * n_layers_u64);
+        let per_dispatch = (VJP_BUDGET_BYTES / (scratch_row + 2 * grad_row))
+            .min(max_binding / grad_row)
+            .min(max_binding / scratch_row)
+            .min(blocks.len() as u64) as usize;
+        let records = gpu_layers(layers);
+        let point_bytes = (n_points * std::mem::size_of::<[f32; 4]>()) as u64;
+        let largest = point_bytes.max(std::mem::size_of_val(records.as_slice()) as u64);
+        if per_dispatch == 0 || largest > max_binding {
+            return Err(RefloxideError::InvalidShape(format!(
+                "reverse pass needs {} bytes per block and {largest} bytes in one buffer, \
+                 device binding limit is {max_binding}",
+                grad_row.max(scratch_row)
+            )));
+        }
+
+        let storage = wgpu::BufferUsages::STORAGE;
+        let init = |label: &str, contents: &[u8], usage| {
+            self.device
+                .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some(label),
+                    contents,
+                    usage,
+                })
+        };
+        let empty = |label: &str, size: u64, usage| {
+            self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some(label),
+                size,
+                usage,
+                mapped_at_creation: false,
+            })
+        };
+        let points_buf = init("vjp-points", bytemuck::cast_slice(&points), storage);
+        drop(points);
+        let layers_buf = init("vjp-layers", bytemuck::cast_slice(&records), storage);
+        drop(records);
+        let copy_dst = wgpu::BufferUsages::COPY_DST;
+        let copy_src = wgpu::BufferUsages::COPY_SRC;
+        let params_buf = empty(
+            "vjp-params",
+            std::mem::size_of::<VjpParams>() as u64,
+            wgpu::BufferUsages::UNIFORM | copy_dst,
+        );
+        let blocks_buf = empty(
+            "vjp-blocks",
+            (per_dispatch * std::mem::size_of::<GpuBlock>()) as u64,
+            storage | copy_dst,
+        );
+        let out_buf = empty("vjp-point-out", point_bytes, storage | copy_src);
+        let grad_bytes = per_dispatch as u64 * grad_row;
+        let grad_buf = empty("vjp-grad", grad_bytes, storage | copy_src);
+        let scratch_buf = empty("vjp-scratch", per_dispatch as u64 * scratch_row, storage);
+        let grad_read = empty(
+            "vjp-grad-readback",
+            grad_bytes,
+            wgpu::BufferUsages::MAP_READ | copy_dst,
+        );
+        let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("refloxide-vjp"),
+            layout: &self.vjp_pipeline.get_bind_group_layout(0),
+            entries: &[
+                (0, &params_buf),
+                (1, &points_buf),
+                (2, &blocks_buf),
+                (3, &layers_buf),
+                (4, &out_buf),
+                (5, &grad_buf),
+                (6, &scratch_buf),
+            ]
+            .map(|(binding, buf)| wgpu::BindGroupEntry {
+                binding,
+                resource: buf.as_entire_binding(),
+            }),
+        });
+
+        let mut acc = vec![0.0f64; n_stacks * row_len];
+        for chunk in blocks.chunks(per_dispatch) {
+            let groups = to_u32(chunk.len().div_ceil(WORKGROUP_SIZE as usize), "workgroups")?;
+            let groups_x = groups.min(self.limits.max_compute_workgroups_per_dimension);
+            let groups_y = groups.div_ceil(groups_x);
+            let params = VjpParams {
+                n_blocks: to_u32(chunk.len(), "n_blocks")?,
+                n_layers: to_u32(n_layers, "n_layers")?,
+                row_pitch: groups_x * WORKGROUP_SIZE,
+                _pad: 0,
+            };
+            self.queue
+                .write_buffer(&params_buf, 0, bytemuck::bytes_of(&params));
+            self.queue
+                .write_buffer(&blocks_buf, 0, bytemuck::cast_slice(chunk));
+            let used = chunk.len() as u64 * grad_row;
+            let mut encoder = self
+                .device
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("refloxide-vjp"),
+                });
+            {
+                let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some("refloxide-vjp"),
+                    timestamp_writes: None,
+                });
+                pass.set_pipeline(&self.vjp_pipeline);
+                pass.set_bind_group(0, &bind_group, &[]);
+                pass.dispatch_workgroups(groups_x, groups_y, 1);
+            }
+            encoder.copy_buffer_to_buffer(&grad_buf, 0, &grad_read, 0, used);
+            self.queue.submit(Some(encoder.finish()));
+            self.read_mapped(&grad_read, used, |rows: &[f32]| {
+                for (blk, row) in chunk.iter().zip(rows.chunks_exact(row_len)) {
+                    let s = blk.stack as usize;
+                    for (a, &g) in acc[s * row_len..(s + 1) * row_len].iter_mut().zip(row) {
+                        *a += f64::from(g);
+                    }
+                }
+            })?;
+        }
+        drop((
+            grad_buf,
+            grad_read,
+            scratch_buf,
+            blocks_buf,
+            layers_buf,
+            points_buf,
+        ));
+
+        let out_read = empty(
+            "vjp-point-readback",
+            point_bytes,
+            wgpu::BufferUsages::MAP_READ | copy_dst,
+        );
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("refloxide-vjp-out"),
+            });
+        encoder.copy_buffer_to_buffer(&out_buf, 0, &out_read, 0, point_bytes);
+        self.queue.submit(Some(encoder.finish()));
+        let mut refl = vec![[0.0f32; 2]; n_points];
+        let mut grad_q = vec![0.0f32; n_points];
+        self.read_mapped(&out_read, point_bytes, |out: &[[f32; 4]]| {
+            for (r, &i) in out.iter().zip(&order) {
+                refl[i as usize] = [r[0], r[1]];
+                grad_q[i as usize] = r[2];
+            }
+        })?;
+        let grad_layers = acc
+            .as_chunks::<6>()
+            .0
+            .iter()
+            .map(|g| g.map(|v| v as f32))
+            .collect();
+        Ok(GpuVjp {
+            refl,
+            grad_q,
+            grad_layers,
+        })
+    }
+
+    /// Waits for the queue, maps the first `size` bytes of `buf`, and hands
+    /// them to `read` as a slice of `T` before unmapping.
+    fn read_mapped<T: Pod>(
+        &self,
+        buf: &wgpu::Buffer,
+        size: u64,
+        read: impl FnOnce(&[T]),
+    ) -> Result<()> {
+        let (tx, rx) = mpsc::channel();
+        buf.map_async(wgpu::MapMode::Read, ..size, move |res| {
+            let _ = tx.send(res);
+        });
+        self.device
+            .poll(wgpu::PollType::wait_indefinitely())
+            .map_err(|e| RefloxideError::Gpu(format!("device poll failed: {e}")))?;
+        rx.recv()
+            .map_err(|e| RefloxideError::Gpu(format!("readback channel closed: {e}")))?
+            .map_err(|e| RefloxideError::Gpu(format!("readback map failed: {e}")))?;
+        let view = buf
+            .get_mapped_range(..size)
+            .map_err(|e| RefloxideError::Gpu(format!("readback view failed: {e}")))?;
+        read(bytemuck::cast_slice(&view));
+        drop(view);
+        buf.unmap();
+        Ok(())
     }
 
     /// Double-single (df64) reflectance for independent `(q, stack)` points.
@@ -762,22 +1114,8 @@ impl GpuContext {
         encoder.copy_buffer_to_buffer(&out_buf, 0, &read_buf, 0, out_bytes);
         self.queue.submit(Some(encoder.finish()));
 
-        let (tx, rx) = mpsc::channel();
-        read_buf.map_async(wgpu::MapMode::Read, .., move |res| {
-            let _ = tx.send(res);
-        });
-        self.device
-            .poll(wgpu::PollType::wait_indefinitely())
-            .map_err(|e| RefloxideError::Gpu(format!("device poll failed: {e}")))?;
-        rx.recv()
-            .map_err(|e| RefloxideError::Gpu(format!("readback channel closed: {e}")))?
-            .map_err(|e| RefloxideError::Gpu(format!("readback map failed: {e}")))?;
-        let view = read_buf
-            .get_mapped_range(..)
-            .map_err(|e| RefloxideError::Gpu(format!("readback view failed: {e}")))?;
-        let out: Vec<O> = bytemuck::cast_slice(&view).to_vec();
-        drop(view);
-        read_buf.unmap();
+        let mut out = Vec::new();
+        self.read_mapped(&read_buf, out_bytes, |v: &[O]| out = v.to_vec())?;
         Ok(out)
     }
 }
@@ -836,6 +1174,152 @@ pub fn uniaxial_reflectivity_batch(
     })
 }
 
+/// `f32` device inputs of the uniaxial point entries, built in one pass.
+///
+/// The single place where the GPU point paths validate their inputs, map
+/// tensors to susceptibilities ([`refloxide_core::berreman_susceptibility`]
+/// of the `xx` and `zz` entries, in `f64`, as
+/// [`refloxide_core::layer_coeffs`] does) and
+/// narrow to `f32`. Rows are read through an iterator, so callers holding
+/// flat or strided arrays (the Python binding) need no per-stack
+/// `Vec<Layer>` and `Matrix3` copies.
+#[derive(Debug, Clone)]
+pub struct PointInputsF32 {
+    /// Scattering vector per point.
+    pub q: Vec<f32>,
+    /// Stack index per point.
+    pub stack_of: Vec<u32>,
+    /// Vacuum wavenumber per stack.
+    pub k0: Vec<f32>,
+    /// Row-major `(n_stacks, n_layers)` layer records.
+    pub records: Vec<LayerCoeffs<f32>>,
+    /// Depth of every stack.
+    pub n_layers: usize,
+}
+
+impl PointInputsF32 {
+    /// Validates equal-depth point inputs and narrows them.
+    ///
+    /// # Parameters
+    /// - `q`: scattering vector per point in `1/Angstrom`.
+    /// - `stack_of`: stack index per point.
+    /// - `rows`: `(thickness, sigma, tensor[0, 0], tensor[2, 2])` per layer,
+    ///   row-major `(n_stacks, n_layers)` with `n_stacks = energies_ev.len()`.
+    /// - `n_layers`: depth of every stack.
+    /// - `energies_ev`: photon energy per stack.
+    ///
+    /// # Errors
+    /// The checks of [`validate_points`] for equal-depth stacks, in its
+    /// order and with its messages: [`RefloxideError::InvalidShape`] for no
+    /// energies; per stack [`RefloxideError::InvalidEnergy`] and
+    /// [`RefloxideError::InsufficientLayers`]; then
+    /// [`RefloxideError::InvalidShape`] for a `stack_of` length different
+    /// from `q` or an out-of-range stack index (reported as given). Also
+    /// [`RefloxideError::InvalidShape`] when `rows` does not hold
+    /// `n_stacks * n_layers` entries.
+    pub fn new(
+        q: impl ExactSizeIterator<Item = f64>,
+        stack_of: impl ExactSizeIterator<Item = usize>,
+        rows: impl Iterator<Item = (f64, f64, Complex<f64>, Complex<f64>)>,
+        n_layers: usize,
+        energies_ev: &[f64],
+    ) -> Result<Self> {
+        let n_stacks = energies_ev.len();
+        if n_stacks == 0 {
+            return Err(RefloxideError::InvalidShape(
+                "uniaxial_reflectivity_batch requires at least one energy".into(),
+            ));
+        }
+        for &e in energies_ev {
+            if !e.is_finite() || e <= 0.0 {
+                return Err(RefloxideError::InvalidEnergy(e));
+            }
+            if n_layers < 2 {
+                return Err(RefloxideError::InsufficientLayers(n_layers));
+            }
+        }
+        if stack_of.len() != q.len() {
+            return Err(RefloxideError::InvalidShape(format!(
+                "stack_of length {} must match q length {}",
+                stack_of.len(),
+                q.len()
+            )));
+        }
+        // Every index below `n_stacks` then fits in u32.
+        to_u32(n_stacks, "n_stacks")?;
+        let mut stacks = Vec::with_capacity(stack_of.len());
+        for s in stack_of {
+            if s >= n_stacks {
+                return Err(RefloxideError::InvalidShape(format!(
+                    "stack index {s} out of range for {n_stacks} stacks"
+                )));
+            }
+            stacks.push(s as u32);
+        }
+        let chi = |t: Complex<f64>| {
+            let c = refloxide_core::berreman_susceptibility(t);
+            Complex::new(c.re as f32, c.im as f32)
+        };
+        let records: Vec<LayerCoeffs<f32>> = rows
+            .map(|(thickness, sigma, t_xx, t_zz)| LayerCoeffs {
+                chi_o: chi(t_xx),
+                chi_e: chi(t_zz),
+                thickness: thickness as f32,
+                sigma: sigma as f32,
+            })
+            .collect();
+        if records.len() != n_stacks * n_layers {
+            return Err(RefloxideError::InvalidShape(format!(
+                "{} layer rows != n_stacks ({n_stacks}) * n_layers ({n_layers})",
+                records.len()
+            )));
+        }
+        Ok(Self {
+            q: q.map(|v| v as f32).collect(),
+            stack_of: stacks,
+            k0: energies_ev.iter().map(|&e| wavenumber(e) as f32).collect(),
+            records,
+            n_layers,
+        })
+    }
+
+    /// Validates and narrows per-stack `Vec<Layer>` and `Matrix3` inputs.
+    ///
+    /// Runs [`validate_points`] first, so the errors are those of the CPU
+    /// point entries, then requires every stack to have the same depth.
+    ///
+    /// # Errors
+    /// As for [`validate_points`], plus [`RefloxideError::InvalidShape`] for
+    /// ragged layer counts.
+    pub fn from_stacks(
+        q: &[f64],
+        stack_of: &[usize],
+        layers: &[Vec<Layer>],
+        tensor: &[Vec<Matrix3<Complex<f64>>>],
+        energies_ev: &[f64],
+    ) -> Result<Self> {
+        validate_points(q, stack_of, layers, tensor, energies_ev)?;
+        let n_layers = layers[0].len();
+        if layers.iter().any(|l| l.len() != n_layers) {
+            return Err(RefloxideError::InvalidShape(
+                "gpu kernels require the same layer count for every stack".into(),
+            ));
+        }
+        let rows = layers.iter().zip(tensor).flat_map(|(ls, ts)| {
+            ls.iter()
+                .zip(ts)
+                .map(|(l, t)| (l.thickness, l.sigma, t[(0, 0)], t[(2, 2)]))
+        });
+        Self::new(
+            q.iter().copied(),
+            stack_of.iter().copied(),
+            rows,
+            n_layers,
+            energies_ev,
+        )
+    }
+}
+
 /// GPU counterpart of [`refloxide_tmm::uniaxial::uniaxial_reflectivity_points`].
 ///
 /// Precision, transmission (`NaN`), and cross-polarized (zero) semantics are
@@ -853,13 +1337,7 @@ pub fn uniaxial_reflectivity_points(
     tensor: &[Vec<Matrix3<Complex<f64>>>],
     energies_ev: &[f64],
 ) -> Result<UniaxialOutput> {
-    validate_points(q, stack_of, layers, tensor, energies_ev)?;
-    let n_layers = layers[0].len();
-    if layers.iter().any(|l| l.len() != n_layers) {
-        return Err(RefloxideError::InvalidShape(
-            "gpu kernels require the same layer count for every stack".into(),
-        ));
-    }
+    let inputs = PointInputsF32::from_stacks(q, stack_of, layers, tensor, energies_ev)?;
     let nan = Complex::new(f64::NAN, f64::NAN);
     let tran = vec![[[nan; 2]; 2]; q.len()];
     if q.is_empty() {
@@ -868,27 +1346,13 @@ pub fn uniaxial_reflectivity_points(
             tran,
         });
     }
-    let narrow = |z: Complex<f64>| Complex::new(z.re as f32, z.im as f32);
-    let records: Vec<LayerCoeffs<f32>> = layers
-        .iter()
-        .zip(tensor)
-        .flat_map(|(l, t)| layer_coeffs(l, t))
-        .map(|c| LayerCoeffs {
-            chi_o: narrow(c.chi_o),
-            chi_e: narrow(c.chi_e),
-            thickness: c.thickness as f32,
-            sigma: c.sigma as f32,
-        })
-        .collect();
-    let q32: Vec<f32> = q.iter().map(|&v| v as f32).collect();
-    let k0: Vec<f32> = energies_ev.iter().map(|&e| wavenumber(e) as f32).collect();
-    let stack32 = stack_of
-        .iter()
-        .map(|&s| u32::try_from(s))
-        .collect::<std::result::Result<Vec<u32>, _>>()
-        .map_err(|_| RefloxideError::InvalidShape("stack index exceeds u32".into()))?;
-
-    let out = shared_context()?.reflectivity_points(&q32, &stack32, &k0, &records, n_layers)?;
+    let out = shared_context()?.reflectivity_points(
+        &inputs.q,
+        &inputs.stack_of,
+        &inputs.k0,
+        &inputs.records,
+        inputs.n_layers,
+    )?;
     let refl = out
         .iter()
         .map(|r| [[f64::from(r[0]), 0.0], [0.0, f64::from(r[1])]])
@@ -963,4 +1427,133 @@ pub fn uniaxial_reflectivity_points_jvp(
             .map(|r| [f64::from(r[2]), f64::from(r[3])])
             .collect(),
     })
+}
+
+/// GPU counterpart of [`refloxide_tmm::uniaxial::uniaxial_reflectivity_points_vjp`].
+///
+/// Values, weights and records are narrowed to `f32` for the reverse shader
+/// ([`GpuContext::reflectivity_points_vjp`]); outputs are widened back to
+/// `f64` with the CPU layout and conventions: layer gradients only in
+/// columns 0 (thickness) and 3 (sigma), zero for the fronting and the
+/// backing's thickness; tensor gradients `-4 chi_bar` in entries `[0, 0]`
+/// and `[2, 2]` only. Every stack must have the same number of layers.
+///
+/// # Errors
+/// As for the CPU reverse pass, [`RefloxideError::InvalidShape`] for ragged
+/// layer counts, and [`RefloxideError::Gpu`] for device failures.
+pub fn uniaxial_reflectivity_points_vjp(
+    q: &[f64],
+    stack_of: &[usize],
+    layers: &[Vec<Layer>],
+    tensor: &[Vec<Matrix3<Complex<f64>>>],
+    energies_ev: &[f64],
+    weights: &[[f64; 2]],
+) -> Result<PointsVjpOutput> {
+    let inputs = PointInputsF32::from_stacks(q, stack_of, layers, tensor, energies_ev)?;
+    if weights.len() != q.len() {
+        return Err(RefloxideError::InvalidShape(format!(
+            "weights length {} must match q length {}",
+            weights.len(),
+            q.len()
+        )));
+    }
+    let n_layers = inputs.n_layers;
+    let w32: Vec<[f32; 2]> = weights.iter().map(|w| w.map(|v| v as f32)).collect();
+    let out = shared_context()?.reflectivity_points_vjp(
+        &inputs.q,
+        &inputs.stack_of,
+        &inputs.k0,
+        &inputs.records,
+        n_layers,
+        &w32,
+    )?;
+    drop((inputs, w32));
+    let mut grad_layers = Vec::with_capacity(layers.len());
+    let mut grad_tensor = Vec::with_capacity(layers.len());
+    for rows in out.grad_layers.chunks_exact(n_layers) {
+        let mut layer_rows = Vec::with_capacity(n_layers);
+        let mut tensor_rows = Vec::with_capacity(n_layers);
+        for (j, g) in rows.iter().map(|g| g.map(f64::from)).enumerate() {
+            let thickness = if j == 0 || j + 1 == n_layers {
+                0.0
+            } else {
+                g[4]
+            };
+            let sigma = if j == 0 { 0.0 } else { g[5] };
+            layer_rows.push([thickness, 0.0, 0.0, sigma]);
+            let mut m = Matrix3::<Complex<f64>>::zeros();
+            m[(0, 0)] = Complex::new(g[0], g[1]) * -4.0;
+            m[(2, 2)] = Complex::new(g[2], g[3]) * -4.0;
+            tensor_rows.push(m);
+        }
+        grad_layers.push(layer_rows);
+        grad_tensor.push(tensor_rows);
+    }
+    Ok(PointsVjpOutput {
+        refl: out
+            .refl
+            .iter()
+            .map(|r| [f64::from(r[0]), f64::from(r[1])])
+            .collect(),
+        grad_q: out.grad_q.iter().map(|&g| f64::from(g)).collect(),
+        grad_layers,
+        grad_tensor,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use refloxide_core::layer_coeffs;
+
+    /// The narrowed records equal `layer_coeffs` narrowed, bit for bit,
+    /// including `beta = 0` and `-0` entries.
+    #[test]
+    fn point_inputs_match_layer_coeffs() {
+        let c = Complex::new;
+        let layers = vec![vec![
+            Layer::new(0.0, 0.0, 0.0, 0.0),
+            Layer::new(12.5, 1e-3, 2e-4, 3.25),
+            Layer::new(0.0, 2e-3, 0.0, 1.5),
+        ]];
+        let diag = |o: Complex<f64>, e: Complex<f64>| {
+            let mut m = Matrix3::zeros();
+            m[(0, 0)] = o;
+            m[(2, 2)] = e;
+            m
+        };
+        let tensor = vec![vec![
+            diag(c(0.0, 0.0), c(0.0, -0.0)),
+            diag(c(1e-3, 2e-4), c(-3e-3, 1e-5)),
+            diag(c(2e-3, 0.0), c(2e-3, -0.0)),
+        ]];
+        let inputs = PointInputsF32::from_stacks(&[0.1], &[0], &layers, &tensor, &[284.0])
+            .unwrap_or_else(|e| panic!("{e}"));
+        let bits = |z: Complex<f32>| (z.re.to_bits(), z.im.to_bits());
+        for (got, want) in inputs
+            .records
+            .iter()
+            .zip(layer_coeffs(&layers[0], &tensor[0]))
+        {
+            let narrow = |z: Complex<f64>| Complex::new(z.re as f32, z.im as f32);
+            assert_eq!(bits(got.chi_o), bits(narrow(want.chi_o)));
+            assert_eq!(bits(got.chi_e), bits(narrow(want.chi_e)));
+            assert_eq!(got.thickness.to_bits(), (want.thickness as f32).to_bits());
+            assert_eq!(got.sigma.to_bits(), (want.sigma as f32).to_bits());
+        }
+    }
+
+    /// The reverse shader parses and validates with naga (no GPU needed).
+    #[test]
+    fn vjp_shader_validates() {
+        let source = include_str!("recursive_vjp.wgsl");
+        let module = naga::front::wgsl::parse_str(source)
+            .unwrap_or_else(|e| panic!("{}", e.emit_to_string(source)));
+        naga::valid::Validator::new(
+            naga::valid::ValidationFlags::all(),
+            naga::valid::Capabilities::empty(),
+        )
+        .validate(&module)
+        .unwrap_or_else(|e| panic!("{}", e.emit_to_string(source)));
+    }
 }
