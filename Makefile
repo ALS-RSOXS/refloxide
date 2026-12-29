@@ -57,8 +57,18 @@ test-matrix-cov:
 # Dependency vulnerability scanning
 # GHSA-rr9w-vmjp-9cg9: Pillow ImageMath crash, no fixed release yet. Pillow is only
 # pulled in by matplotlib (dev group). The scan fails again once a fix exists.
+# PYSEC-2025-189, 192 to 197: reported against torch 2.6.0. The records give the last
+# affected version as "2.6.0-NA" or "2.6.0-cu124" and no fixed version, so the scan
+# flags every torch release. refloxide calls none of the affected functions.
 pysentry:
-	uv run pysentry-rs --ignore-while-no-fix GHSA-rr9w-vmjp-9cg9
+	uv run pysentry-rs --ignore-while-no-fix GHSA-rr9w-vmjp-9cg9 \
+		--ignore-while-no-fix PYSEC-2025-189 \
+		--ignore-while-no-fix PYSEC-2025-192 \
+		--ignore-while-no-fix PYSEC-2025-193 \
+		--ignore-while-no-fix PYSEC-2025-194 \
+		--ignore-while-no-fix PYSEC-2025-195 \
+		--ignore-while-no-fix PYSEC-2025-196 \
+		--ignore-while-no-fix PYSEC-2025-197
 
 
 # Documentation
