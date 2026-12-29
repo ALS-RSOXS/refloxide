@@ -137,10 +137,8 @@ fn main() {
         println!("N {si_} {name}");
         for l in st {
             let mut row = format!("L {si_} {:e}", l.thickness);
-            for i in 0..3 {
-                for j in 0..3 {
-                    row += &format!(" {:e} {:e}", l.chi[i][j].re, l.chi[i][j].im);
-                }
+            for c in l.chi.iter().flatten() {
+                row += &format!(" {:e} {:e}", c.re, c.im);
             }
             println!("{row}");
         }
