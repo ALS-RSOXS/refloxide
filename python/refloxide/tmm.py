@@ -20,6 +20,7 @@ from refloxide.rust import (
     uniaxial_reflectivity_batch,
     uniaxial_reflectivity_points,
     uniaxial_reflectivity_points_jvp,
+    uniaxial_reflectivity_points_vjp,
 )
 
 __all__ = [
@@ -29,4 +30,5 @@ __all__ = [
     "uniaxial_reflectivity_batch",
     "uniaxial_reflectivity_points",
     "uniaxial_reflectivity_points_jvp",
+    "uniaxial_reflectivity_points_vjp",
 ]

@@ -25,7 +25,7 @@ use num_complex::Complex;
 use super::{mode_kz, LayerCoeffs, Real};
 use refloxide_core::c4x4::{zero, Mat4};
 use refloxide_core::error::{RefloxideError, Result};
-use refloxide_core::math::exact_inv_4x4_generic;
+use refloxide_core::math::inverse_4x4;
 
 type C<T> = Complex<T>;
 type Mat2<T> = [[C<T>; 2]; 2];
@@ -290,7 +290,7 @@ pub(crate) fn reflect_chain<T: Real, M: Eigenmodes<T>>(
                 }
             }
         }
-        let di_a = exact_inv_4x4_generic(&above.dynamic()).ok_or_else(|| singular(j - 1))?;
+        let di_a = inverse_4x4(&above.dynamic()).ok_or_else(|| singular(j - 1))?;
         let (dd, dkz) = above.diff(&below);
         let k = interface(&di_a, &above.kz(), &below.kz(), &dd, &dkz, sigma);
         let num = add2(&block(&k, UP, DOWN), &mul2(&block(&k, UP, UP), &g));

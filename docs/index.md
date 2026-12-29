@@ -79,4 +79,4 @@ prek install
 
 ## License
 
-This project is licensed under the GPL-3.0 License - see the [LICENSE](https://github.com/HarlanHeilman/refloxide/blob/main/LICENSE) file for details.
+This project is licensed under the BSD-3-Clause License - see the [LICENSE](https://github.com/HarlanHeilman/refloxide/blob/main/LICENSE) file for details.

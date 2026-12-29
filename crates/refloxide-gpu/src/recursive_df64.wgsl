@@ -80,6 +80,21 @@ fn fresnel(a: Layer, ma: Modes, b: Layer, mb: Modes, sigma: vec2<f32>, k0sq: vec
     return Fresnel(r_s, r_p);
 }
 
+// (p, s) reflectance when the fronting kz is zero (vacuum at q = 0): the top
+// coefficient is -1, so R = 1, or 0 if every row is vacuum.
+fn grazing(base: u32, n: u32) -> vec2<f32> {
+    var r = vec2<f32>(0.0, 0.0);
+    for (var j = 0u; j < n; j = j + 1u) {
+        if (any(layers[base + j].chi_e != vec4<f32>(0.0, 0.0, 0.0, 0.0))) {
+            r.x = 1.0;
+        }
+        if (any(layers[base + j].chi_o != vec4<f32>(0.0, 0.0, 0.0, 0.0))) {
+            r.y = 1.0;
+        }
+    }
+    return r;
+}
+
 @compute @workgroup_size(64)
 fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let idx = gid.x + gid.y * params.row_pitch;
@@ -123,5 +138,13 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         lb = la;
         mb = ma;
     }
-    out[idx] = vec4<f32>(cd_norm_sqr(x_p), cd_norm_sqr(x_s));
+    var r = vec4<f32>(cd_norm_sqr(x_p), cd_norm_sqr(x_s));
+    // mb holds the fronting's modes after the loop.
+    if (cd_norm_sqr(mb.k_e).x == 0.0) {
+        r = vec4<f32>(grazing(base, n).x, 0.0, r.zw);
+    }
+    if (cd_norm_sqr(mb.k_o).x == 0.0) {
+        r = vec4<f32>(r.xy, grazing(base, n).y, 0.0);
+    }
+    out[idx] = r;
 }

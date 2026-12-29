@@ -21,9 +21,9 @@ import numpy as np
 from periodictable.xsf import index_of_refraction
 
 from refloxide.model import MaterialSLD, ReflectModel
+from refloxide.rust import HC_EV_ANGSTROM
 
 ENERGY_EV = 250.0
-HC_EV_A = 12398.42
 ZNPC_THICK_A = 200.0
 ZNPC_DENSITY = 2.0
 SI_DENSITY = 2.33
@@ -39,7 +39,7 @@ model = ReflectModel(structure)
 
 # %% Grazing-angle sweep through the Brewster neighborhood
 
-wavelength_a = HC_EV_A / ENERGY_EV
+wavelength_a = HC_EV_ANGSTROM / ENERGY_EV
 theta_deg = np.linspace(5.0, 70.0, 1401)
 q = (4.0 * np.pi / wavelength_a) * np.sin(np.deg2rad(theta_deg))
 r = model(q, ENERGY_EV)

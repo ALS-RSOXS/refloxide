@@ -14,6 +14,55 @@ from typing import Literal
 import numpy as np
 from numpy.typing import NDArray
 
+HC_EV_ANGSTROM: float
+"""``h c / e`` in eV * angstrom (exact in the 2019 SI): wavelength = hc / energy."""
+
+def points_reflectance_f32(
+    q: NDArray[np.float32],
+    stack_index: NDArray[np.int64],
+    layers: NDArray[np.float32],
+    tensor: NDArray[np.complex64],
+    energies_ev: NDArray[np.float32],
+) -> NDArray[np.float32]:
+    """``[R_pp, R_ss]`` per point on C-contiguous arrays, computed in float32.
+
+    Used by :mod:`refloxide.torch`; other callers want
+    :func:`uniaxial_reflectivity_points`.
+    """
+
+def points_reflectance_f64(
+    q: NDArray[np.float64],
+    stack_index: NDArray[np.int64],
+    layers: NDArray[np.float64],
+    tensor: NDArray[np.complex128],
+    energies_ev: NDArray[np.float64],
+) -> NDArray[np.float64]:
+    """As :func:`points_reflectance_f32`, in float64."""
+
+def points_gradient_f32(
+    q: NDArray[np.float32],
+    stack_index: NDArray[np.int64],
+    layers: NDArray[np.float32],
+    tensor: NDArray[np.complex64],
+    energies_ev: NDArray[np.float32],
+    weights: NDArray[np.float32],
+) -> tuple[NDArray[np.float32], NDArray[np.float32], NDArray[np.complex64]]:
+    """Gradient of ``sum(weights * R)`` over ``(q, layers, tensor)``, in float32.
+
+    Used by :mod:`refloxide.torch`; other callers want
+    :func:`uniaxial_reflectivity_points_vjp`.
+    """
+
+def points_gradient_f64(
+    q: NDArray[np.float64],
+    stack_index: NDArray[np.int64],
+    layers: NDArray[np.float64],
+    tensor: NDArray[np.complex128],
+    energies_ev: NDArray[np.float64],
+    weights: NDArray[np.float64],
+) -> tuple[NDArray[np.float64], NDArray[np.float64], NDArray[np.complex128]]:
+    """As :func:`points_gradient_f32`, in float64."""
+
 def general_reflectivity(
     q: NDArray[np.float64],
     layers: NDArray[np.float64],
@@ -27,6 +76,10 @@ def general_reflectivity(
     ----------
     q
         Scattering wavevectors in inverse angstroms. Shape ``(numpnts,)``.
+        This is the vacuum value ``q = 2 k0 sin(theta)``, also when the
+        fronting is not vacuum: with a fronting susceptibility ``chi_f`` and
+        a ``q_f`` measured inside it, pass ``sqrt(q_f**2 - 4 * k0**2 * chi_f)``.
+        ``|q|`` above ``2 k0`` (normal incidence) is clamped to it.
     layers
         Per-layer rows ``[d, sld_real, sld_imag, sigma]`` of shape
         ``(nlayers, 4)``. Fronting and backing thicknesses are ignored.
@@ -71,6 +124,10 @@ def uniaxial_reflectivity(
     ----------
     q
         Scattering wavevectors in inverse angstroms. Shape ``(numpnts,)``.
+        This is the vacuum value ``q = 2 k0 sin(theta)``, also when the
+        fronting is not vacuum: with a fronting susceptibility ``chi_f`` and
+        a ``q_f`` measured inside it, pass ``sqrt(q_f**2 - 4 * k0**2 * chi_f)``.
+        ``|q|`` above ``2 k0`` (normal incidence) is clamped to it.
     layers
         Per-layer rows ``[d, sld_real, sld_imag, sigma]`` of shape
         ``(nlayers, 4)``. The first and last rows describe the fronting and
@@ -88,7 +145,7 @@ def uniaxial_reflectivity(
         The pool size can also be capped globally with the environment
         variable ``RAYON_NUM_THREADS``.
     device
-        ``"cpu"`` (default) runs the double-precision 4x4 kernel.
+        ``"cpu"`` (default) runs the double-precision kernel.
         ``"gpu"`` runs the single-precision uniaxial-z recursion on a
         process-wide GPU context (Metal, Vulkan, or DX12 via wgpu): inputs
         are narrowed to ``float32`` on the device, reflectance agrees with
@@ -115,9 +172,8 @@ def uniaxial_reflectivity(
         Layer count mismatch, fewer than two slabs, malformed input shapes,
         or non-finite or non-positive ``energy_ev``.
     RuntimeError
-        Dynamic matrix is singular at some (layer, q-index), with the
-        offending indices reported in the exception message; or, with
-        ``device="gpu"``, no GPU is available or the build lacks GPU support.
+        With ``device="gpu"``, no GPU is available or the build lacks GPU
+        support.
     """
     ...
 
@@ -135,6 +191,7 @@ def uniaxial_reflectivity_batch(
     ----------
     q
         Scattering wavevectors, shape ``(n_q,)``.
+        Vacuum value, clamped to ``2 k0``; see :func:`uniaxial_reflectivity`.
     layers
         Per-energy slab rows, shape ``(n_E, N, 4)``.
     tensor
@@ -282,6 +339,7 @@ def uniaxial_reflectivity_points(
     ----------
     q
         Scattering wavevector per point, shape ``(n_points,)``.
+        Vacuum value, clamped to ``2 k0``; see :func:`uniaxial_reflectivity`.
     stack_index
         Non-negative stack index per point, shape ``(n_points,)``; each entry
         must be ``< n_stacks``.
@@ -363,6 +421,65 @@ def uniaxial_reflectivity_points_jvp(
     ------
     ValueError
         Malformed shapes or invalid energies.
+    RuntimeError
+        GPU unavailable.
+    """
+    ...
+
+def uniaxial_reflectivity_points_vjp(
+    q: NDArray[np.float64],
+    stack_index: NDArray[np.int64],
+    layers: NDArray[np.float64],
+    tensor: NDArray[np.complex128],
+    energies_ev: NDArray[np.float64],
+    weights: NDArray[np.float64],
+    parallel: bool = True,
+    device: Literal["cpu", "gpu"] = "cpu",
+) -> tuple[
+    NDArray[np.float64],
+    NDArray[np.float64],
+    NDArray[np.float64],
+    NDArray[np.complex128],
+]:
+    """Reflectance and full gradient of a weighted sum of reflectance at ``(q, stack)``.
+
+    Reverse-mode counterpart of :func:`uniaxial_reflectivity_points_jvp`:
+    one call returns the gradient of
+    ``L = sum(weights[:, 0] * R_pp + weights[:, 1] * R_ss)`` with respect to
+    ``q``, ``layers`` and ``tensor``, at about twice the cost of the
+    reflectance alone.
+
+    Parameters
+    ----------
+    q, stack_index, layers, tensor, energies_ev
+        As in :func:`uniaxial_reflectivity_points`.
+    weights
+        ``[w_pp, w_ss]`` per point, shape ``(n_points, 2)``.
+    parallel
+        When ``True``, parallelize over stacks and their points on the CPU.
+    device
+        ``"cpu"`` (``float64``) or ``"gpu"`` (the ``float32`` reverse shader,
+        any depth; results returned as ``float64``).
+
+    Returns
+    -------
+    refl
+        ``[R_pp, R_ss]`` per point, shape ``(n_points, 2)``.
+    grad_q
+        ``dL/dq`` per point, shape ``(n_points,)``; zero where
+        ``|q / 2| > k0``.
+    grad_layers
+        ``dL/d layers``, shape ``(n_stacks, N, 4)``; only columns 0
+        (thickness) and 3 (sigma) are nonzero, and the fronting's thickness
+        and sigma and the backing's thickness are zero.
+    grad_tensor
+        ``dL/d Re + 1j dL/d Im`` of ``tensor``, shape ``(n_stacks, N, 3, 3)``;
+        only entries ``[0, 0]`` and ``[2, 2]`` are nonzero.
+
+    Raises
+    ------
+    ValueError
+        Malformed shapes (including ``weights``) or invalid energies.
     RuntimeError
         GPU unavailable.
     """

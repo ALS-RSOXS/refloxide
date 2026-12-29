@@ -14,6 +14,63 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- The license is BSD-3-Clause instead of GPL-3.0. Code derived from GPL projects was
+  replaced; `THIRD_PARTY_NOTICES.md` credits NIST P-RSoXR
+
+### Features
+
+- **tmm:** Add `uniaxial_reflectivity_points_vjp`, values plus the gradient of
+  a weighted reflectance sum with respect to `q`, thickness, roughness and the
+  `xx`/`zz` tensor entries in one reverse pass
+- **torch:** Add `refloxide.torch.uniaxial_reflectance`, a differentiable
+  reflectance on PyTorch tensors, with Rust kernels on the CPU (float32 and
+  float64) and Metal kernels on `mps`. Install with `refloxide[torch]`
+- **gpu:** Add the same reverse pass as a wgpu shader
+  (`device="gpu"`, float32), with no layer cap
+
+### Bug Fixes
+
+- **tmm:** A lossless layer (`beta` exactly 0) below its critical angle now
+  gives the decaying wave in the uniaxial recursion, the uniaxial 4x4 and
+  R-matrix kernels and the forward-mode derivative (JVP), matching wgpu and
+  the general 4x4 kernel
+- **tmm:** At `q = 0` under vacuum the uniaxial recursion, its forward- and
+  reverse-mode derivatives and the wgpu shaders give `R = 1` with zero
+  derivatives, where a vacuum film or gap gave NaN
+- **tmm:** The CPU recursion returns NaN for a NaN layer or tensor entry
+  instead of `R = 1`
+- One exact `hc` (12398.419843... eV angstrom, 2019 SI) replaces three rounded
+  values, and is importable as `refloxide.rust.HC_EV_ANGSTROM`. The kernel's
+  wavelength moves by 4.4e-8 relative, so reflectance shifts slightly: most
+  near interference minima
+
+- **tmm:** `uniaxial_reflectivity`, its batch and its points form gave a wrong
+  `R` (tens of percent) for stacks absorbing enough to overflow the 4x4 product,
+  and raised at `q = 0` and `q >= 2 k0`. They now run a decaying recursion that
+  also carries transmission, and have no singular case
+
+### Documentation
+
+- `q` is the vacuum value and is clamped to `2 k0`; how to convert a `q` defined
+  inside a non-vacuum fronting
+- Third-party notice for the NIST P-RSoXR code under `refloxide.pxr.plugin`
+
+### Changed
+
+- `refloxide.pxr` and `refloxide.python.model` compute on the Rust kernel and
+  honour `parallel`
+- `refloxide.python.tmm` is a new NumPy implementation, kept as a reference to
+  benchmark and check against. Only `uniaxial_reflectivity` remains, returning
+  `(refl, tran)`; the `calculate_*` helpers are gone
+
+### Performance
+
+- **tmm:** `uniaxial_reflectivity` on the CPU is about 6x faster for multilayers
+- **tmm:** Uniaxial recursion about 2x faster (one square-root rule, layer
+  records hoisted out of the per-point loop)
+
 ## [0.3.0] - 2026-10-25
 
 ### Features

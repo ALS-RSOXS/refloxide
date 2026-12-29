@@ -202,7 +202,7 @@ plt.show()
 refloxide_structure.plot.param("density|orientation")
 plt.show()
 
-# %% 2. Speed comparison -- vs. stock, python.model (its own pure-Python kernel)
+# %% 2. Speed comparison -- vs. stock, python.model (pure-Python structures)
 
 
 def time_it(fn, n: int = 200, warmup: int = 5) -> float:

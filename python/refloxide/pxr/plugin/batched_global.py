@@ -23,6 +23,7 @@ from refnx.dataset import Data1D
 
 from refloxide.pxr.layout import apply_laboratory_scales, reflectivity_for_pol
 from refloxide.pxr.plugin.dispersive_model import resolve_instrument
+from refloxide.rust import HC_EV_ANGSTROM
 from refloxide.tmm import uniaxial_reflectivity as rust_uniaxial_reflectivity
 
 if TYPE_CHECKING:
@@ -132,7 +133,7 @@ def _q_grid_for_pol(
     theta_offset_p: float,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Apply laboratory theta offsets and return ``(qvals, qvals_1, qvals_2)``."""
-    wavelength = 12398.42 / energy
+    wavelength = HC_EV_ANGSTROM / energy
     x = np.asarray(x, dtype=np.float64)
     if pol == "s":
         theta = np.arcsin(x * wavelength / (4 * np.pi)) * 180 / np.pi

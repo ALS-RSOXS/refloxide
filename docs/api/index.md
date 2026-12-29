@@ -10,7 +10,7 @@ Python API pages are generated from source with mkdocstrings. The PyO3 extension
 ## Python
 
 - [refloxide](python/refloxide.md) — top-level package (Rust TMM default)
-- [refloxide.python.tmm](python/python/tmm.md) — opt-in pure-Python TMM
+- [refloxide.python.tmm](python/python/tmm.md) — pure-Python TMM reference
 - [refloxide.pxr](python/pxr/index.md) — legacy path (will relocate; prefer top-level modules)
 
 ## Rust

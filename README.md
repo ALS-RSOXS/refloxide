@@ -106,4 +106,4 @@ GitHub’s “Cite this repository” button uses [`CITATION.cff`](CITATION.cff)
 
 ## License
 
-GPL-3.0 — see [LICENSE](LICENSE).
+BSD-3-Clause — see [LICENSE](LICENSE) and [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).

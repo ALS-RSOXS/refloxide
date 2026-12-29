@@ -8,7 +8,7 @@ and other surfaces by submodule name; they are not re-exported here.
 * :mod:`refloxide.data` — cached optical constants and reflectivity datasets.
 * :mod:`refloxide.model` — energy-deferred ``Structure`` / ``ReflectModel``.
 * :mod:`refloxide.objective` — multi-energy ``Objective`` for refnx fitters.
-* :mod:`refloxide.python.tmm` — opt-in pure-Python TMM (import by submodule).
+* :mod:`refloxide.python.tmm` — pure-Python TMM reference (import by submodule).
 * :mod:`refloxide.python.model` — opt-in pure-Python modeling (pyref.fitting-shaped).
 
 Legacy helpers remain under :mod:`refloxide.pxr` and emit a deprecation warning

@@ -10,7 +10,7 @@ from refnx.analysis import Parameters, possibly_create_parameter
 from scipy.interpolate import splev, splrep
 
 from refloxide.pxr.layout import apply_laboratory_scales, reflectivity_for_pol
-from refloxide.python.tmm import uniaxial_reflectivity as _python_uniaxial_reflectivity
+from refloxide.rust import HC_EV_ANGSTROM, uniaxial_reflectivity
 
 if TYPE_CHECKING:
     from refnx.analysis import Parameter
@@ -30,15 +30,15 @@ def _uniaxial_reflectivity(
     *,
     parallel: bool = False,
 ) -> tuple[np.ndarray, np.ndarray, list[Any]]:
-    """Pure-Python TMM kernel for the plugin / ``refloxide.python.model`` path."""
-    _ = parallel
-    refl, tran, *components = _python_uniaxial_reflectivity(
+    """Rust uniaxial kernel, with an empty component list for API compatibility."""
+    refl, tran = uniaxial_reflectivity(
         np.asarray(q, dtype=np.float64),
         np.asarray(slabs, dtype=np.float64),
         np.asarray(tensor, dtype=np.complex128),
         float(energy),
+        parallel=parallel,
     )
-    return np.asarray(refl, dtype=np.float64), tran, list(components)
+    return refl, tran, []
 
 
 class ReflectModel:
@@ -393,7 +393,7 @@ class ReflectModel:
         }
 
         # Wavelength in Angstroms
-        wavelength = 12398.42 / self.energy  # type: ignore
+        wavelength = HC_EV_ANGSTROM / self.energy  # type: ignore
 
         # Handle polarization-specific adjustments
         if self.pol in ("sp", "ps"):
@@ -478,7 +478,7 @@ class ReflectModel:
         Properly accounts for theta offsets between s and p polarizations.
         """
         # Wavelength in Angstroms
-        wavelength = 12398.42 / self.energy  # type: ignore
+        wavelength = HC_EV_ANGSTROM / self.energy  # type: ignore
 
         # Convert x (q) to theta (in degrees)
         theta = np.arcsin(x * wavelength / (4 * np.pi)) * 180 / np.pi

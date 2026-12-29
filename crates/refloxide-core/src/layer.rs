@@ -13,8 +13,10 @@ use crate::real::Real;
 /// Complex alias used throughout the kernel.
 type C = Complex<f64>;
 
-/// Photon energy to wavelength conversion constant in `eV * Angstrom`.
-pub const HC_EV_ANGSTROM: f64 = 12398.4193;
+/// Photon energy to wavelength conversion constant `h c / e` in `eV * Angstrom`.
+///
+/// Exact in the 2019 SI (`h`, `c` and `e` are defined values), rounded to `f64`.
+pub const HC_EV_ANGSTROM: f64 = 12_398.419_843_320_025;
 
 /// One slab in a stratified medium.
 ///
@@ -96,6 +98,6 @@ pub fn layer_coeffs(layers: &[Layer], tensor: &[Matrix3<C>]) -> Vec<LayerCoeffs<
 }
 
 /// Diagonal susceptibility `eps - 1 = conj(-2 t)` of `eps = conj(I - 2 t)`.
-fn berreman_susceptibility(t: C) -> C {
+pub fn berreman_susceptibility(t: C) -> C {
     (t * C::new(-2.0, 0.0)).conj()
 }

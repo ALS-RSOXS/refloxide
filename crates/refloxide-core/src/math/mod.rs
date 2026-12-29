@@ -2,7 +2,6 @@
 //!
 //! This module has no dependency on any solver.
 
-mod exact_inv4;
+mod inverse4;
 
-pub use exact_inv4::exact_inv_4x4;
-pub use exact_inv4::exact_inv_4x4_generic;
+pub use inverse4::inverse_4x4;

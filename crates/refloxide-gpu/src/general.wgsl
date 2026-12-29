@@ -174,7 +174,7 @@ struct Inverse {
     m: array<array<C, 4>, 4>,
 }
 
-// Adjugate inverse; ok = false when |det| < EPS^2 (as exact_inv_4x4_generic).
+// Adjugate inverse; ok = false when |det| < EPS^2 (as inverse_4x4).
 fn inv4(m: array<array<C, 4>, 4>) -> Inverse {
     let cof = cofactors(m);
     var det = C_ZERO;

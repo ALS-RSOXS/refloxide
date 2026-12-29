@@ -1,0 +1,19 @@
+[package]
+name = "native_recursion"
+version = "0.0.0"
+edition = "2021"
+publish = false
+description = "Times refloxide_tmm::kernel::solve_flat_recursive on rayon for the refloxide.torch evaluation"
+
+[workspace]
+
+[dependencies]
+refloxide-tmm = { path = "../../../crates/refloxide-tmm" }
+refloxide-core = { path = "../../../crates/refloxide-core" }
+num-complex = "0.4"
+libc = "0.2"
+
+# Same release settings as the main workspace, which builds the native extension.
+[profile.release]
+lto = "fat"
+codegen-units = 1

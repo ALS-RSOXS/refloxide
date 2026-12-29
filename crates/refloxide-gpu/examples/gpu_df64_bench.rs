@@ -6,10 +6,9 @@
 use std::time::Instant;
 
 use num_complex::Complex;
+use refloxide_core::HC_EV_ANGSTROM;
 use refloxide_gpu::GpuContext;
 use refloxide_tmm::kernel::{solve_flat_recursive, LayerCoeffs};
-
-const HC_EV_ANGSTROM: f64 = 12398.4193;
 
 fn chi(d: f64, b: f64) -> Complex<f64> {
     Complex::new(-2.0 * d, 2.0 * b)

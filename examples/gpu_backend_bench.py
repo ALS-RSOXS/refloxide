@@ -1,23 +1,19 @@
-"""Uniaxial backend bench: serial CPU, parallel CPU, GPU, PyPXR/refnx plugin.
+"""Uniaxial backend bench: serial CPU, parallel CPU, GPU, pure Python.
 
 Compares the same uniaxial stack across:
 
 * ``refloxide`` CPU ``parallel=False``
 * ``refloxide`` CPU ``parallel=True``
 * ``refloxide`` GPU (``device="gpu"``, skipped when no adapter)
-* **PyPXR / refnx plugin** — in-tree ``refloxide.pxr.plugin.model.reflectivity``
-  (pure-Python uniaxial TMM; the polarized refnx-plugin path)
+* **pure Python** — the NumPy 4x4 reference kernel ``refloxide.python.tmm``
 
 Headline sizes: **1 film slab** and **10_000 film slabs** (plus vacuum /
 substrate rows). Metrics: median wall time and peak Python heap
 (``tracemalloc``).
 
-``refnx`` is required only for the plugin import graph (dev/plugin extras),
-not as a core runtime dependency of the Rust kernels.
-
 Run::
 
-    uv sync --group dev --group plugin
+    uv sync --group dev
     uv run python examples/gpu_backend_bench.py --plot
 """
 
@@ -32,7 +28,6 @@ import subprocess
 import sys
 import time
 import tracemalloc
-import warnings
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from itertools import pairwise
@@ -40,6 +35,8 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 import numpy as np
+
+from refloxide.python.tmm import uniaxial_reflectivity as python_uniaxial_reflectivity
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -55,14 +52,14 @@ ASSETS_DIR = (
 BACKEND_SERIAL = "refloxide CPU serial"
 BACKEND_PARALLEL = "refloxide CPU parallel"
 BACKEND_GPU = "refloxide GPU"
-BACKEND_PYPXR = "PyPXR / refnx plugin"
+BACKEND_PYTHON = "Pure Python"
 
-BACKEND_ORDER = (BACKEND_SERIAL, BACKEND_PARALLEL, BACKEND_GPU, BACKEND_PYPXR)
+BACKEND_ORDER = (BACKEND_SERIAL, BACKEND_PARALLEL, BACKEND_GPU, BACKEND_PYTHON)
 BACKEND_SHORT = {
     BACKEND_SERIAL: "CPU serial",
     BACKEND_PARALLEL: "CPU parallel",
     BACKEND_GPU: "GPU",
-    BACKEND_PYPXR: "PyPXR",
+    BACKEND_PYTHON: "Python",
 }
 
 # Ruff-style single accent: ALS soft-X-ray violet (synchrotron / RSOXS adjacent).
@@ -138,32 +135,13 @@ def _graded_arrays(n_film: int) -> tuple[np.ndarray, np.ndarray]:
     return layers, tensor
 
 
-def _try_pypxr_plugin_callable(
+def _python_reference(
     layers: np.ndarray, tensor: np.ndarray, energy_ev: float
-) -> Callable[[np.ndarray], object] | None:
-    """PyPXR-shaped refnx plugin uniaxial path (in-tree ``pxr.plugin``)."""
-    try:
-        with warnings.catch_warnings():
-            warnings.simplefilter("ignore", DeprecationWarning)
-            from refloxide.pxr.plugin.model import reflectivity as plugin_reflectivity
-    except ImportError as exc:
-        print(f"PyPXR plugin unavailable: {exc}", flush=True)
-        return None
+) -> Callable[[np.ndarray], object]:
+    """The pure-Python 4x4 kernel on the same arrays."""
 
     def _call(q: np.ndarray) -> object:
-        out = plugin_reflectivity(
-            q,
-            layers,
-            tensor,
-            energy=energy_ev,
-            dq=0.0,
-            backend="uni",
-            parallel=False,
-        )
-        if out is None:
-            msg = "pxr.plugin.reflectivity returned None"
-            raise RuntimeError(msg)
-        return out
+        return python_uniaxial_reflectivity(q, layers, tensor, energy_ev)
 
     return _call
 
@@ -207,7 +185,7 @@ BACKEND_RSS_KEY = {
     BACKEND_SERIAL: "serial",
     BACKEND_PARALLEL: "parallel",
     BACKEND_GPU: "gpu",
-    BACKEND_PYPXR: "pypxr",
+    BACKEND_PYTHON: "python",
 }
 
 
@@ -240,7 +218,6 @@ def _rss_worker_source(*, backend_key: str, n_film: int, n_q: int) -> str:
     return f"""
 import platform
 import resource
-import warnings
 
 import numpy as np
 
@@ -283,12 +260,9 @@ elif backend == "parallel":
 elif backend == "gpu":
     from refloxide.tmm import uniaxial_reflectivity
     uniaxial_reflectivity(q, layers, tensor, ENERGY_EV, parallel=False, device="gpu")
-elif backend == "pypxr":
-    warnings.simplefilter("ignore", DeprecationWarning)
-    from refloxide.pxr.plugin.model import reflectivity
-    reflectivity(
-        q, layers, tensor, energy=ENERGY_EV, dq=0.0, backend="uni", parallel=False
-    )
+elif backend == "python":
+    from refloxide.python.tmm import uniaxial_reflectivity
+    uniaxial_reflectivity(q, layers, tensor, ENERGY_EV)
 else:
     raise SystemExit("unknown backend")
 rss = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
@@ -372,22 +346,12 @@ def run_case(
             notes=gpu_note,
         )
 
-    plugin_fn = _try_pypxr_plugin_callable(layers, tensor, ENERGY_EV)
-    if plugin_fn is None:
-        rows.append(
-            _skipped(
-                BACKEND_PYPXR,
-                case,
-                n_layers,
-                "skipped: install refnx via uv sync --group plugin",
-            )
-        )
-    else:
-        add(
-            BACKEND_PYPXR,
-            lambda: plugin_fn(q),
-            notes="pxr.plugin uniaxial (pure-Python TMM)",
-        )
+    python_fn = _python_reference(layers, tensor, ENERGY_EV)
+    add(
+        BACKEND_PYTHON,
+        lambda: python_fn(q),
+        notes="refloxide.python.tmm (NumPy 4x4)",
+    )
 
     return rows
 
@@ -771,7 +735,7 @@ def best_results_markdown(
         return ""
     ref = max(panel, key=lambda r: r.median_s)
     lines = [
-        "| Backend | Time | vs PyPXR | RSS |",
+        "| Backend | Time | vs Python | RSS |",
         "| --- | ---: | ---: | ---: |",
     ]
     for r in panel:
@@ -809,7 +773,7 @@ def ranking_failures(
             BACKEND_GPU,
             BACKEND_PARALLEL,
             BACKEND_SERIAL,
-            BACKEND_PYPXR,
+            BACKEND_PYTHON,
         )
         if b in panel
     ]
@@ -820,11 +784,11 @@ def ranking_failures(
                 f"slower than {BACKEND_SHORT[right]} "
                 f"({panel[right].median_s * 1e3:.1f} ms) at {n_film} slabs"
             )
-    if BACKEND_GPU in panel and BACKEND_PYPXR in panel:
-        speedup = panel[BACKEND_PYPXR].median_s / panel[BACKEND_GPU].median_s
+    if BACKEND_GPU in panel and BACKEND_PYTHON in panel:
+        speedup = panel[BACKEND_PYTHON].median_s / panel[BACKEND_GPU].median_s
         if speedup < min_gpu_speedup:
             failures.append(
-                f"ranking: GPU speedup vs PyPXR is {speedup:.1f}x "
+                f"ranking: GPU speedup vs Python is {speedup:.1f}x "
                 f"(need >={min_gpu_speedup:g}x) at {n_film} slabs"
             )
     return failures
@@ -996,13 +960,13 @@ def main() -> None:
     parser.add_argument(
         "--enforce-ranking",
         action="store_true",
-        help="Fail when 10k-slab order is not GPU < parallel < serial < PyPXR",
+        help="Fail when 10k-slab order is not GPU < parallel < serial < Python",
     )
     parser.add_argument(
         "--min-gpu-speedup",
         type=float,
         default=50.0,
-        help="Minimum PyPXR/GPU wall-time ratio at 10k slabs when both exist",
+        help="Minimum Python/GPU wall-time ratio at 10k slabs when both exist",
     )
     parser.add_argument(
         "--max-time-ratio",

@@ -32,6 +32,7 @@ from refloxide.pxr.plugin.dispersive_instrument import (
     safely_setp_param,
 )
 from refloxide.pxr.plugin.dispersive_model import DispersiveReflectModel, select
+from refloxide.rust import HC_EV_ANGSTROM
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -312,7 +313,7 @@ def tighten_theta_offset_bounds_for_compiled(
 
 def min_data_grazing_angle_deg(q: np.ndarray, energy_ev: float) -> float:
     """Return the smallest laboratory grazing angle (degrees) in ``q``."""
-    wavelength = 12398.42 / float(energy_ev)
+    wavelength = HC_EV_ANGSTROM / float(energy_ev)
     sin_theta = np.clip(
         np.asarray(q, dtype=np.float64) * wavelength / (4.0 * np.pi),
         0.0,

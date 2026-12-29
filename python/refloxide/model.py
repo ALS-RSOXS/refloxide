@@ -38,6 +38,7 @@ from refloxide import optics, tmm
 from refloxide.data import OpticalConstants
 from refloxide.instrument import ExperimentCorrections, InstrumentFieldView, energy_tag
 from refloxide.pxr.plugin.structure import compound_density
+from refloxide.rust import HC_EV_ANGSTROM
 
 type Device = Literal["cpu", "gpu"]
 """Kernel device: ``"cpu"`` (f64 4x4) or ``"gpu"`` (f32 recursion via wgpu)."""
@@ -2548,7 +2549,6 @@ class Reflectivity(NamedTuple):
     p: NDArray[np.float64]
 
 
-_HC_EV_ANGSTROM = 12398.42
 _FWHM = 2.0 * np.sqrt(2.0 * np.log(2.0))
 
 
@@ -2562,7 +2562,7 @@ def _theta_shifted_q(
     """
     if theta_offset_deg == 0.0:
         return q
-    wavelength = _HC_EV_ANGSTROM / energy_ev
+    wavelength = HC_EV_ANGSTROM / energy_ev
     arg = np.clip(q * wavelength / (4.0 * np.pi), -1.0, 1.0)
     theta_deg = np.degrees(np.arcsin(arg)) + theta_offset_deg
     return (4.0 * np.pi / wavelength) * np.sin(np.radians(theta_deg))
@@ -2605,12 +2605,7 @@ def _smeared_uniaxial_reflectivity(
     """Constant-dQ/Q resolution smearing, evaluated through the Rust kernel.
 
     Same log-grid + Gaussian-convolution + spline-interpolation technique
-    `refloxide.pxr.plugin.model._smeared_reflectivity` uses, but calling
-    `refloxide.tmm.uniaxial_reflectivity` (Rust) instead of
-    `refloxide.python.tmm.uniaxial_reflectivity` — the actual
-    "proper Rust consideration" fix, since the smearing math itself
-    (`numpy.convolve` over ~51 points, `scipy` spline evaluation) was
-    already cheap and vectorized; the old bottleneck was the kernel call.
+    `refloxide.pxr.plugin.model._smeared_reflectivity` uses.
     """
     from scipy.interpolate import splev, splrep
 

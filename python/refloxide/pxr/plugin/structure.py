@@ -15,13 +15,11 @@ from refnx.reflect.interface import Erf, Step
 from scipy.interpolate import interp1d
 
 from refloxide.pxr.plugin.model import reflectivity
+from refloxide.rust import HC_EV_ANGSTROM
 
 if TYPE_CHECKING:
     from numpy.typing import NDArray
 
-speed_of_light = 299792458  # m/s
-plank_constant = 4.135667697e-15  # ev*s
-hc = (speed_of_light * plank_constant) * 1e10  # ev*A
 
 tensor_index = ["xx", "yy", "zz"]  # Indexing for later definitions
 
@@ -1214,7 +1212,7 @@ class MaterialSLD(Scatterer):
         self._parameters.extend([self.density, self.energy_offset])
         # --------/ depriciated / --------------
         self._wavelength = (
-            hc / self.energy
+            HC_EV_ANGSTROM / self.energy
         )  # Convert to Angstroms for later calculations
 
     def __repr__(self):

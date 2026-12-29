@@ -6,9 +6,8 @@
 //! `cargo run --release --no-default-features --example kernel_precision`.
 
 use num_complex::Complex;
+use refloxide_core::HC_EV_ANGSTROM;
 use refloxide_tmm::kernel::{solve_flat, solve_point_recursive, solve_point_rmatrix, LayerCoeffs};
-
-const HC_EV_ANGSTROM: f64 = 12398.4193;
 
 fn chi_from_delta_beta(delta: f64, beta: f64) -> Complex<f64> {
     Complex::new(-2.0 * delta, 2.0 * beta)
