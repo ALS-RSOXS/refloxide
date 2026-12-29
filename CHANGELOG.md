@@ -26,7 +26,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `xx`/`zz` tensor entries in one reverse pass
 - **torch:** Add `refloxide.torch.uniaxial_reflectance`, a differentiable
   reflectance on PyTorch tensors, with Rust kernels on the CPU (float32 and
-  float64) and Metal kernels on `mps`. Install with `refloxide[torch]`
+  float64), Metal kernels on `mps` and torch operations on any other device.
+  Install with `refloxide[torch]`
+- **torch:** Add `refloxide.torch.reflectivity` for batches of isotropic slab
+  models given as scattering length densities, in any length unit, with `q` in
+  the ambient medium and defined past the largest reachable `q`
 - **gpu:** Add the same reverse pass as a wgpu shader
   (`device="gpu"`, float32), with no layer cap
 

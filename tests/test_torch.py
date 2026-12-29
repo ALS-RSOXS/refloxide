@@ -647,9 +647,3 @@ def test_zero_q_is_total_reflection_with_zero_gradient(
     for leaf in leaves:
         assert leaf.grad is not None
         assert torch.all(leaf.grad == 0)
-
-
-def test_device_without_a_kernel_is_rejected_by_name() -> None:
-    args = {name: t.to("meta") for name, t in _valid().items()}
-    with pytest.raises(NotImplementedError, match=r"'meta'.*cpu, mps"):
-        uniaxial_reflectance(**args)

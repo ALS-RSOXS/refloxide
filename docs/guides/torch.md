@@ -1,11 +1,42 @@
 # PyTorch
 
-`refloxide.torch` evaluates uniaxial reflectance on torch tensors and
-propagates gradients through it. Install the extra:
+`refloxide.torch` evaluates reflectance on torch tensors and propagates
+gradients through it. Install the extra:
 
 ```bash
 uv add "refloxide[torch]"
 ```
+
+## Slab models
+
+`reflectivity` takes a batch of isotropic slab models as scattering length
+densities, in any one length unit (nm here):
+
+```python
+import torch
+from refloxide.torch import reflectivity
+
+q = torch.linspace(0.1, 3.0, 256)  # 1/nm
+thickness = torch.tensor([[15.0], [22.0]], requires_grad=True)
+roughness = torch.tensor([[0.4, 0.3], [0.5, 0.3]])
+sld_re = torch.tensor([[7.0e-4, 1.2e-3], [6.0e-4, 1.2e-3]])
+sld_im = torch.tensor([[3.0e-5, 2.0e-4], [2.0e-5, 2.0e-4]])
+
+refl = reflectivity(
+    q, thickness, roughness, sld_re, sld_im, wavelength=4.36, polarization=0.5
+)  # (2, 256)
+refl.log().sum().backward()
+print(thickness.grad)
+```
+
+`q` is defined in the ambient medium. A grid may run past the largest `q` the
+wavelength reaches: the curve continues smoothly there instead of raising.
+
+In a training loop, call it in the loss on the training device, or in a
+`DataLoader` worker to simulate curves. torch limits a worker to one thread and
+the kernels follow; forked workers are safe.
+
+## Anisotropic stacks
 
 ```python
 import torch
@@ -31,14 +62,17 @@ print(delta.grad)
 Points are independent: `q[i]` is evaluated on stack `stack_index[i]`, so
 stacks may have different q-grids and energies.
 
+## Devices
+
 | Device | Kernel | Precision |
 | --- | --- | --- |
 | `cpu` | Rust, on the tensors' memory | float32, float64 |
 | `mps` (torch 2.7 or newer) | Metal | float32 |
+| any other, such as `cuda` | torch operations | as the device allows |
 
-Any other device raises `NotImplementedError`. Gradients reach `q`, thickness,
-roughness and the `xx` / `zz` tensor entries; double backward and
-`torch.func` transforms are not supported. See the function's docstring for
-the conventions at clamped and grazing points.
+Gradients reach every tensor argument of `reflectivity`, and `q`, thickness,
+roughness and the `xx` / `zz` tensor entries of `uniaxial_reflectance`. The
+compiled kernels do not support double backward or `torch.func` transforms. See
+the docstrings for the conventions at clamped and grazing points.
 
 `bench/torch/evaluate.py` compares it with the native entry points.

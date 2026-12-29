@@ -216,6 +216,7 @@ kernel void recursion_forward(
     constant uint& n,
     constant uint& offset,
     constant uint& count,
+    constant uint& limit,
     uint t [[thread_position_in_grid]]) {
     if (t >= count) {
         return;
@@ -225,7 +226,10 @@ kernel void recursion_forward(
     uint base = s * n;
     float k0 = k0s[s];
     float k0sq = k0 * k0;
-    float kz = clamp(q[idx] * 0.5f, -k0, k0);
+    float kz = q[idx] * 0.5f;
+    if (limit != 0) {
+        kz = clamp(kz, -k0, k0);
+    }
     float kzv2 = kz * kz;
     Layer lb = load(rec, base + n - 1);
     Modes mb = modes(lb, kzv2, k0sq);
@@ -274,6 +278,7 @@ kernel void recursion_vjp(
     constant uint& n,
     constant uint& first_block,
     constant uint& n_blocks,
+    constant uint& limit,
     uint t [[thread_position_in_grid]]) {
     if (t >= n_blocks) {
         return;
@@ -293,8 +298,8 @@ kernel void recursion_vjp(
     for (uint p = start; p < end; p++) {
         uint idx = uint(order[p]);
         float half_q = q[idx] * 0.5f;
-        bool clamped = abs(half_q) > k0;
-        float kz = min(max(half_q, -k0), k0);
+        bool clamped = limit != 0 && abs(half_q) > k0;
+        float kz = clamped ? (half_q > 0.0f ? k0 : -k0) : half_q;
         float kzv2 = kz * kz;
 
         // Bottom-up recursion; sc[i] holds the amplitudes entering
@@ -483,6 +488,7 @@ def forward(
     tensor: torch.Tensor,
     energies_ev: torch.Tensor,
     chunk_points: int | None = None,
+    clamp: bool = True,
 ) -> torch.Tensor:
     """Reflectance ``[R_pp, R_ss]``, shape ``(P, 2)``, of float32 ``mps`` inputs.
 
@@ -505,7 +511,19 @@ def forward(
     kernel = _library().recursion_forward
     for offset in range(0, n_points, step):
         count = min(step, n_points - offset)
-        kernel(out, q, order, stack_of, k0, rec, n_rows, offset, count, threads=count)
+        kernel(
+            out,
+            q,
+            order,
+            stack_of,
+            k0,
+            rec,
+            n_rows,
+            offset,
+            count,
+            int(clamp),
+            threads=count,
+        )
     return out
 
 
@@ -535,13 +553,14 @@ def vjp(
     energies_ev: torch.Tensor,
     grad_refl: torch.Tensor,
     chunk_points: int | None = None,
+    clamp: bool = True,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Gradients ``(grad_q, grad_layers, grad_tensor)`` of ``sum(grad_refl * R)``.
 
     Inputs as validated by ``refloxide.torch.uniaxial_reflectance``, float32
     on ``mps``, plus ``grad_refl`` ``(P, 2)`` as per-point weights in the
     column order ``[R_pp, R_ss]``. Conventions: no ``q``
-    gradient where ``|q/2| > k0`` and none through ``R > 1`` (both strict);
+    gradient where ``clamp`` acts on ``q`` and none through ``R > 1`` (both strict);
     ``layers`` gradients only in columns 0 and 3, ``tensor`` gradients only
     in ``[0, 0]`` and ``[2, 2]`` as ``-4 * chi_bar``; exact zeros elsewhere.
     ``chunk_points`` caps the points per dispatch.
@@ -594,6 +613,7 @@ def vjp(
             n_rows,
             first,
             count,
+            int(clamp),
             threads=count,
         )
         rows.index_add_(0, stack[first : first + count], block_rows[:count])
