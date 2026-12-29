@@ -19,6 +19,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **tmm:** Add `uniaxial_reflectivity_points_vjp`, values plus the gradient of
   a weighted reflectance sum with respect to `q`, thickness, roughness and the
   `xx`/`zz` tensor entries in one reverse pass
+- **torch:** Add `refloxide.torch.uniaxial_reflectance`, a differentiable
+  reflectance on PyTorch tensors, with Rust kernels on the CPU (float32 and
+  float64) and Metal kernels on `mps`. Install with `refloxide[torch]`
 - **gpu:** Add the same reverse pass as a wgpu shader
   (`device="gpu"`, float32), with no layer cap
 

@@ -62,7 +62,7 @@ def test_batch_matches_sequential() -> None:
 
 
 def _vjp_problem(counts: list[int], n_film: int, seed: int) -> dict[str, np.ndarray]:
-    """Stacks as in ``refloxide-torch``'s ``seeded_problem``, with shuffled points."""
+    """Stacks as in ``bench/torch``'s ``seeded_problem``, with shuffled points."""
     rng = np.random.default_rng(seed)
     n_stacks, n_rows = len(counts), n_film + 2
     layers = np.zeros((n_stacks, n_rows, 4))

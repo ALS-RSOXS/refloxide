@@ -1,10 +1,10 @@
 //! Times `refloxide_tmm::kernel::solve_flat_recursive` on rayon.
 //!
 //! No Python entry runs the native recursion on rayon over points, so the
-//! refloxide-torch evaluation takes that row from this harness.
+//! refloxide.torch evaluation takes that row from this harness.
 //!
 //! Usage: `native_recursion N_STACKS N_FILM N_Q REPEATS`. Values are drawn
-//! with a fixed seed from the ranges of `bench/reference.py::seeded_problem`
+//! with a fixed seed from the ranges of `bench/torch/reference.py::seeded_problem`
 //! (a vacuum fronting, `N_FILM` uniaxial slabs, an isotropic backing, and the
 //! shared grid `linspace(0.005, 0.25, N_Q)`), but not from the same generator,
 //! so the values differ from the Python problems. Prints one JSON line,

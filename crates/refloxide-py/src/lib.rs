@@ -4,6 +4,8 @@
 //! the `refloxide.rust` module. The GIL is released during the kernel call so
 //! that rayon can actually parallelize across the available threads.
 
+mod points;
+
 use nalgebra::Matrix3;
 use num_complex::Complex;
 use numpy::ndarray::{Array1, Array2, Array3, Array4};
@@ -1067,6 +1069,10 @@ pub fn rust(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(uniaxial_reflectivity_points, m)?)?;
     m.add_function(wrap_pyfunction!(uniaxial_reflectivity_points_jvp, m)?)?;
     m.add_function(wrap_pyfunction!(uniaxial_reflectivity_points_vjp, m)?)?;
+    m.add_function(wrap_pyfunction!(points::points_reflectance_f32, m)?)?;
+    m.add_function(wrap_pyfunction!(points::points_reflectance_f64, m)?)?;
+    m.add_function(wrap_pyfunction!(points::points_gradient_f32, m)?)?;
+    m.add_function(wrap_pyfunction!(points::points_gradient_f64, m)?)?;
     m.add_function(wrap_pyfunction!(general_reflectivity, m)?)?;
     m.add_function(wrap_pyfunction!(bookended_uniaxial_reflectivity, m)?)?;
     m.add_function(wrap_pyfunction!(interp_ooc_linear, m)?)?;

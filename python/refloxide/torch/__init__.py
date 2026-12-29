@@ -1,14 +1,40 @@
-"""Reflectivity physics on torch tensors, running on the tensor's own device."""
+"""Differentiable reflectance on torch tensors, on the tensors' own device.
 
-import torch  # must load before the extension so libtorch is resolved
+Needs the ``refloxide[torch]`` extra; nothing else in refloxide imports torch::
+
+    from refloxide.torch import uniaxial_reflectance
+
+    refl = uniaxial_reflectance(q, stack_index, layers, tensor, energies_ev)
+    refl.sum().backward()
+"""
+
+from __future__ import annotations
+
+try:
+    import torch
+except ModuleNotFoundError as exc:
+    raise ModuleNotFoundError(
+        "refloxide.torch needs PyTorch: install refloxide[torch]", name=exc.name
+    ) from exc
 from torch.autograd.function import once_differentiable
 
-from refloxide_torch import _metal, _rust
+from refloxide import rust
+from refloxide.torch import _metal
 
 __all__ = ["uniaxial_reflectance"]
 
 _COMPLEX_OF = {torch.float32: torch.complex64, torch.float64: torch.complex128}
 _NAMES = ("q", "stack_index", "layers", "tensor", "energies_ev")
+
+
+_DEVICES = ("cpu", "mps")
+
+
+def _arrays(*tensors: torch.Tensor) -> list:
+    """NumPy views of CPU tensors, sharing memory where they are contiguous."""
+    return [
+        t.detach().resolve_conj().resolve_neg().contiguous().numpy() for t in tensors
+    ]
 
 
 def _validate(
@@ -29,6 +55,15 @@ def _validate(
     devices = {name: value.device for name, value in args.items()}
     if len(set(devices.values())) > 1:
         raise ValueError(f"all tensors must be on one device, got {devices}")
+    if q.device.type not in _DEVICES:
+        raise NotImplementedError(
+            f"no reflectance kernel for {q.device.type!r} tensors; "
+            f"supported devices are {', '.join(_DEVICES)}"
+        )
+    if q.device.type == "mps" and not hasattr(torch.mps, "compile_shader"):
+        raise NotImplementedError(
+            f"mps tensors need torch >= 2.7, found {torch.__version__}"
+        )
     floats = {name: args[name].dtype for name in ("q", "layers", "energies_ev")}
     dtype = q.dtype
     if dtype not in _COMPLEX_OF or any(d != dtype for d in floats.values()):
@@ -86,8 +121,8 @@ def _validate(
 class _UniaxialReflectance(torch.autograd.Function):
     """One opaque autograd node: fused forward, fused reverse pass.
 
-    ``mps`` tensors run the Metal kernels of ``_metal``; every other device
-    runs ``_rust`` (native kernels on CPU, the torch-op kernel elsewhere).
+    ``mps`` tensors run the Metal kernels of ``_metal``, CPU tensors the Rust
+    kernels on the tensors' memory.
     """
 
     @staticmethod
@@ -106,16 +141,31 @@ class _UniaxialReflectance(torch.autograd.Function):
             return _metal.forward(
                 q, stack_index, layers, tensor, energies_ev, chunk_points
             )
-        return _rust.forward(q, stack_index, layers, tensor, energies_ev, kernel="auto")
+        run = (
+            rust.points_reflectance_f32
+            if q.dtype == torch.float32
+            else rust.points_reflectance_f64
+        )
+        return torch.from_numpy(
+            run(*_arrays(q, stack_index, layers, tensor, energies_ev))
+        )
 
     @staticmethod
     @once_differentiable
     def backward(ctx, grad_refl: torch.Tensor):
         saved = ctx.saved_tensors
         if saved[0].device.type == "mps":
-            grads = _metal.vjp(*saved, grad_refl, ctx.chunk_points)
+            q, index, layers, tensor, energies = saved
+            grads = _metal.vjp(
+                q, index, layers, tensor, energies, grad_refl, ctx.chunk_points
+            )
         else:
-            grads = _rust.vjp(*saved, grad_refl, ctx.chunk_points, kernel="auto")
+            run = (
+                rust.points_gradient_f32
+                if saved[0].dtype == torch.float32
+                else rust.points_gradient_f64
+            )
+            grads = [torch.from_numpy(g) for g in run(*_arrays(*saved, grad_refl))]
         grad_q, grad_layers, grad_tensor = grads
         needs = ctx.needs_input_grad
         return (
@@ -160,10 +210,9 @@ def uniaxial_reflectance(
     energies_ev
         Photon energy per stack in eV, shape ``(S,)``, finite and positive.
     chunk_points
-        Cap on points per kernel dispatch on ``mps`` (forward and backward) and
-        per backward chunk of the torch-op kernel; no effect on CPU. ``None``
-        for no cap. A Python ``int`` is required; NumPy integers are not
-        accepted.
+        Cap on points per kernel dispatch on ``mps`` (forward and backward);
+        no effect on CPU. ``None`` for no cap. A Python ``int`` is required;
+        NumPy integers are not accepted.
 
     Returns
     -------
@@ -179,25 +228,26 @@ def uniaxial_reflectance(
         For tensors on different devices, wrong shapes, ``stack_index`` out of
         range, non-positive or non-finite energies, ``energies_ev`` requiring a
         gradient, or an invalid ``chunk_points``.
+    NotImplementedError
+        For tensors on a device without a kernel, such as ``cuda``, and for
+        ``mps`` tensors on torch 2.6.
     RuntimeError
-        For a failure inside libtorch, such as a device out of memory.
+        For a failure inside torch, such as a device out of memory.
 
     Notes
     -----
-    - The kernel follows the device: CPU tensors run the fused Rust kernels of
-      ``refloxide-tmm`` on the tensors' memory, ``mps`` tensors run Metal
-      kernels, and any other device runs the torch-op kernel. No device has a
-      layer cap; a 10,000-slab stack runs value and gradient.
+    - The kernel follows the device: CPU tensors run the Rust kernels on the
+      tensors' memory and ``mps`` tensors run Metal kernels. Neither has a
+      layer cap; a 10,000-slab stack runs value and gradient. ``q`` is the
+      vacuum value, see :func:`refloxide.rust.uniaxial_reflectivity`.
     - Gradients reach ``q``, thickness ``layers[..., 0]``, roughness
       ``layers[..., 3]``, ``tensor[..., 0, 0]`` and ``tensor[..., 2, 2]``;
       every other entry gets exact zeros, and ``energies_ev`` must not require
       a gradient. ``q`` gets a zero gradient where ``|q/2| > k0``, and an entry
       clipped because ``R > 1`` gets a zero gradient; at a tie
       (``|q/2| == k0`` or ``R == 1``) the gradient passes, as in the native
-      forward-mode derivative. At exactly ``q = 0``, where a mode's ``kz`` is
-      exactly 0, the adjoint through that square root is taken as zero, so
-      outputs are finite; in float32, whether that point's gradient survives
-      the ``R > 1`` clip depends on rounding.
+      forward-mode derivative. At ``q = 0`` under a vacuum fronting ``R`` is
+      1 (0 for vacuum alone) with zero gradient.
     - For a layer with ``beta`` exactly 0 below its critical angle every
       device takes the decaying wave, as do the native CPU kernels and wgpu.
     - On CPU the kernels use rayon's thread pool, not torch's, so

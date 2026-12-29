@@ -1,9 +1,9 @@
 """Metal kernels for the uniaxial recursion on Apple GPU (``mps``) tensors.
 
-Private to ``refloxide_torch``: ``forward`` and ``vjp`` compute what the Rust
-entries ``_rust.forward`` and ``_rust.vjp`` compute, for float32 tensors on
-``mps``, with one Metal compute kernel each, compiled once on first use
-through ``torch.mps.compile_shader`` with the default (safe) math mode.
+Private to ``refloxide.torch``: ``forward`` and ``vjp`` compute what
+``refloxide_tmm::points`` computes on the CPU, for float32 tensors on ``mps``,
+with one Metal compute kernel each, compiled once on first use through
+``torch.mps.compile_shader`` with the default (safe) math mode.
 
 The arithmetic follows ``refloxide_tmm::kernel::solve_point_hoisted`` (value)
 and ``solve_point_recursive_vjp`` (value and gradient), as ported to wgsl in
@@ -26,10 +26,11 @@ reused by the dispatches of one call and released when it returns.
 from __future__ import annotations
 
 import functools
+import math
 
 import torch
 
-from refloxide_torch import _rust
+from refloxide.rust import HC_EV_ANGSTROM
 
 _SOURCE = r"""
 #include <metal_stdlib>
@@ -455,7 +456,7 @@ def _records(
         ],
         dim=-1,
     ).contiguous()
-    return rec, _rust.wavenumber(energies_ev).contiguous()
+    return rec, (energies_ev * (2.0 * math.pi / HC_EV_ANGSTROM)).contiguous()
 
 
 def _order(stack_index: torch.Tensor) -> torch.Tensor | None:
@@ -485,7 +486,7 @@ def forward(
 ) -> torch.Tensor:
     """Reflectance ``[R_pp, R_ss]``, shape ``(P, 2)``, of float32 ``mps`` inputs.
 
-    Inputs as validated by ``refloxide_torch.uniaxial_reflectance``. One
+    Inputs as validated by ``refloxide.torch.uniaxial_reflectance``. One
     thread per point, points taken in stack order; ``chunk_points`` caps the
     points per dispatch.
     """
@@ -537,9 +538,9 @@ def vjp(
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Gradients ``(grad_q, grad_layers, grad_tensor)`` of ``sum(grad_refl * R)``.
 
-    Inputs as validated by ``refloxide_torch.uniaxial_reflectance``, float32
+    Inputs as validated by ``refloxide.torch.uniaxial_reflectance``, float32
     on ``mps``, plus ``grad_refl`` ``(P, 2)`` as per-point weights in the
-    column order ``[R_pp, R_ss]``. Conventions as ``_rust.vjp``: no ``q``
+    column order ``[R_pp, R_ss]``. Conventions: no ``q``
     gradient where ``|q/2| > k0`` and none through ``R > 1`` (both strict);
     ``layers`` gradients only in columns 0 and 3, ``tensor`` gradients only
     in ``[0, 0]`` and ``[2, 2]`` as ``-4 * chi_bar``; exact zeros elsewhere.

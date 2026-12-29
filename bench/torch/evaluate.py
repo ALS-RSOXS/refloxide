@@ -1,11 +1,11 @@
-"""Evaluation of refloxide-torch against the native engine.
+"""Evaluation of ``refloxide.torch`` against the native engine.
 
-Driver: ``uv run python bench/evaluate.py [--sizes small,medium,large,10k]
+Driver: ``uv run python bench/torch/evaluate.py [--sizes small,medium,large,10k]
 [--repeats 5] [--out PATH]`` runs every contender and mode in a fresh worker
 process, one at a time, and writes a markdown report (default
-``tmp/refloxide-torch/evaluation.md`` at the repository root).
+``tmp/refloxide.torch/evaluation.md`` at the repository root).
 
-Worker: ``uv run python bench/evaluate.py --worker CONTENDER SIZE MODE
+Worker: ``uv run python bench/torch/evaluate.py --worker CONTENDER SIZE MODE
 [--repeats 5]`` measures one cell and prints one JSON line with the keys
 ``contender``, ``size``, ``mode``, ``seconds_median``, ``peak_bytes``,
 ``memory_kind``, ``max_rel_err_value``, ``max_rel_err_grad``,
@@ -41,20 +41,19 @@ from reference import (
     seeded_problem,
     to_torch,
 )
-from refloxide_torch import _rust, uniaxial_reflectance
 
 from refloxide import rust
+from refloxide.torch import uniaxial_reflectance
 
 if TYPE_CHECKING:
     from collections.abc import Callable
 
-CRATE = Path(__file__).resolve().parent.parent
-REPO = CRATE.parent.parent
-HARNESS_MANIFEST = CRATE / "bench" / "native_recursion" / "Cargo.toml"
-HARNESS_BIN = (
-    CRATE / "bench" / "native_recursion" / "target" / "release" / "native_recursion"
-)
-DEFAULT_OUT = REPO / "tmp" / "refloxide-torch" / "evaluation.md"
+HERE = Path(__file__).resolve().parent
+REPO = HERE.parent.parent
+HARNESS = HERE / "native_recursion"
+HARNESS_MANIFEST = HARNESS / "Cargo.toml"
+HARNESS_BIN = HARNESS / "target" / "release" / "native_recursion"
+DEFAULT_OUT = REPO / "tmp" / "refloxide.torch" / "evaluation.md"
 
 SIZES = {
     "small": (1, 5, 200),
@@ -67,7 +66,7 @@ SEED = 0
 WEIGHT_SEED = 5
 MODES = ("forward", "grad")
 CONTENDERS = {
-    "native-cpu-f64-4x4": ("forward",),
+    "native-cpu-f64-transmission": ("forward",),
     "native-cpu-f64-recursion-serial": ("forward",),
     "native-cpu-f64-recursion-rayon": ("forward",),
     "native-cpu-f64-jvp": ("grad",),
@@ -77,20 +76,13 @@ CONTENDERS = {
     "torch-cpu-f64": MODES,
     "torch-cpu-f32": MODES,
     "torch-mps-f32": MODES,
-    "torch-cpu-f64-ops": MODES,
-    "torch-mps-f32-ops": MODES,
-    "torch-cpu-f64-chunk65536": ("grad",),
     "torch-mps-f32-chunk65536": ("grad",),
-    "torch-cpu-f64-taped": ("grad",),
-    "torch-mps-f32-taped": ("grad",),
 }
 GRAD_NAMES = ("q", "layers", "tensor")
 CHUNK_POINTS = 65536
 FORWARD_MODE_LIMIT = 2e8  # directions * points above which directions are subset
 TANGENT_ROW_LIMIT = 1e6  # directions * stacks * rows above which directions are subset
 SUBSET_DIRECTIONS = 8
-TAPE_LIMIT_BYTES = 4e9
-BYTES_PER_COMPLEX = {torch.float32: 8, torch.float64: 16}
 WORKER_TIMEOUT_S = 900
 SLOW_WARMUP_S = 60.0  # a warm-up longer than this is followed by one timed run
 RSS_CAP_BYTES = 8 * 1024**3  # the driver kills a worker above this resident size
@@ -168,66 +160,29 @@ def _reference_gradient(size, problem, weights) -> dict[str, np.ndarray]:
     return native_reverse_gradient(problem, weights)[1]
 
 
-def _torch_contender(name: str) -> tuple[torch.dtype, str, int | None, str]:
-    """``(dtype, device, chunk_points, variant)`` from a ``torch-*`` contender name.
-
-    ``variant`` is ``"auto"`` (public entry), ``"ops"`` (torch-op kernel called
-    directly) or ``"taped"`` (torch-op forward recorded on torch's tape).
-    """
+def _torch_contender(name: str) -> tuple[torch.dtype, str, int | None]:
+    """``(dtype, device, chunk_points)`` from a ``torch-*`` contender name."""
     parts = name.split("-")
     dtype = torch.float64 if parts[2] == "f64" else torch.float32
     chunk = CHUNK_POINTS if "chunk65536" in parts else None
-    variant = next((v for v in ("ops", "taped") if v in parts), "auto")
-    return dtype, parts[1], chunk, variant
+    return dtype, parts[1], chunk
 
 
 def _run_torch(contender, size, mode, repeats, problem, weights) -> dict:
-    dtype, device, chunk, variant = _torch_contender(contender)
-    n_points = problem["q"].size
-    n_film = SIZES[size][1]
-    if variant == "taped":
-        estimate = n_points * n_film * 30 * BYTES_PER_COMPLEX[dtype]
-        if estimate > TAPE_LIMIT_BYTES:
-            return _result(
-                contender,
-                size,
-                mode,
-                skipped=(
-                    f"tape estimate n_points * n_film * 30 * {BYTES_PER_COMPLEX[dtype]}"
-                    f" B = {estimate / 1e9:.1f} GB > 4 GB"
-                ),
-            )
+    dtype, device, chunk = _torch_contender(contender)
     if device == "mps" and not torch.backends.mps.is_available():
         return _result(contender, size, mode, skipped="mps unavailable")
     args = to_torch(problem, dtype, device)
     w = torch.tensor(weights, dtype=dtype, device=device)
 
-    plain = [args[n] for n in ("q", "stack_index", "layers", "tensor", "energies_ev")]
-
     def forward():
         with torch.no_grad():
-            if variant == "ops":
-                return _rust.forward(*plain, kernel="ops"), None
             return uniaxial_reflectance(**args), None
 
     def grad():
-        if variant == "ops":
-            refl = _rust.forward(*plain, kernel="ops")
-            grads = _rust.vjp(*plain, w, chunk, kernel="ops")
-            return refl, dict(zip(GRAD_NAMES, grads, strict=True))
         leaves = {n: args[n].detach().requires_grad_(True) for n in GRAD_NAMES}
         full = {**args, **leaves}
-        if variant == "taped":
-            refl = _rust.forward(
-                full["q"],
-                full["stack_index"],
-                full["layers"],
-                full["tensor"],
-                full["energies_ev"],
-                kernel="ops",
-            )
-        else:
-            refl = uniaxial_reflectance(**full, chunk_points=chunk)
+        refl = uniaxial_reflectance(**full, chunk_points=chunk)
         (w * refl).sum().backward()
         return refl.detach(), {n: leaves[n].grad for n in GRAD_NAMES}
 
@@ -431,7 +386,7 @@ def run_cell(contender: str, size: str, mode: str, repeats: int) -> dict:
     cmd += ["--repeats", str(repeats)]
     with tempfile.TemporaryFile("w+") as out, tempfile.TemporaryFile("w+") as err:
         proc = subprocess.Popen(
-            cmd, cwd=CRATE, stdout=out, stderr=err, start_new_session=True
+            cmd, cwd=HERE, stdout=out, stderr=err, start_new_session=True
         )
         start, reason = time.monotonic(), None
         while proc.poll() is None:
@@ -555,14 +510,8 @@ def _notes(contender: str, size: str, rows: dict[str, dict], repeats: int) -> st
                 f"{mode}: driver memory {_bytes(row['baseline_bytes'])} after setup, "
                 f"{_bytes(row['baseline_bytes'] + row['peak_bytes'])} after the runs"
             )
-    if contender == "native-cpu-f64-4x4":
+    if contender == "native-cpu-f64-transmission":
         notes.append("also computes transmission")
-        errors = [r["max_rel_err_value"] for r in rows.values()]
-        if any(e is not None and e > 1 for e in errors):
-            notes.append(
-                "values clipped to R = 1 where the 4x4 transfer product loses "
-                "precision in this deep stack (refloxide 0.2.1 gives the same)"
-            )
     if contender == "native-cpu-f64-recursion-serial":
         notes.append("one thread; is the value reference")
     if contender == "native-cpu-f64-recursion-rayon":
@@ -583,25 +532,21 @@ def _notes(contender: str, size: str, rows: dict[str, dict], repeats: int) -> st
         notes.append("gradient by forward mode; device memory not visible, rss only")
     if contender == "wgpu-f32-vjp":
         notes.append("reverse pass; device memory not visible, rss only")
-    if contender.startswith("torch-") and _torch_contender(contender)[3] == "auto":
+    if contender.startswith("torch-"):
         cpu = contender.startswith("torch-cpu")
-        notes.append("fused Rust kernels" if cpu else "Metal kernels")
-    if contender.endswith("-ops"):
-        notes.append("torch-op kernel, called directly")
+        notes.append("Rust kernels" if cpu else "Metal kernels")
     if "chunk65536" in contender:
         if contender.startswith("torch-cpu"):
             notes.append("chunk_points has no effect on the CPU kernels")
         elif n_points <= CHUNK_POINTS:
             notes.append(f"{n_points} points <= chunk cap, so one dispatch")
-    if "taped" in contender:
-        notes.append("torch-op kernel; whole layer loop on torch's tape")
     return "; ".join(notes)
 
 
 METHOD = """\
 ## Method
 
-- Problems: `bench/reference.py::seeded_problem(n_stacks, n_film, n_q, seed=0)`
+- Problems: `bench/torch/reference.py::seeded_problem(n_stacks, n_film, n_q, seed=0)`
   with the sizes in the section titles (`n_q` is 200, and 1,000 at `10k`).
   Weights for the gradient workload are
   `np.random.default_rng(5).uniform(0.5, 1.5, (n_points, 2))`.
@@ -613,20 +558,12 @@ METHOD = """\
     forward with grad tracking and `.backward()`. On CPU tensors that runs the
     fused Rust kernels (value, and a reverse pass that recomputes the first
     sweep); on `mps` it runs the Metal kernels.
-  - `*-ops` call the torch-op kernel directly through the private
-    `refloxide_torch._rust.forward(..., kernel="ops")`, and for `grad` that
-    forward followed by `_rust.vjp(..., weights, None, kernel="ops")` (the two
-    calls the autograd node makes, without the autograd node itself).
-  - `*-taped` record the torch-op forward (`_rust.forward(..., kernel="ops")`)
-    on torch's tape and call `.backward()`. They are skipped when
-    `n_points * n_film * 30 * bytes_per_complex` (8 B for complex64, 16 B for
-    complex128) exceeds 4 GB (4e9 B).
   - `native-cpu-f64-vjp` and `wgpu-f32-vjp` call
     `refloxide.rust.uniaxial_reflectivity_points_vjp` once (`device="cpu"`,
     f64, or `device="gpu"`, f32 on the device), which returns the values and
     the gradient.
   - The forward-mode contenders (`native-cpu-f64-jvp`, `wgpu-f32` in `grad`)
-    use `bench/reference.py::native_gradient` with `6 N + 1` directions
+    use `bench/torch/reference.py::native_gradient` with `6 N + 1` directions
     (`N = n_film + 2`); the time includes building the tangents and
     contracting the Jacobian in NumPy.
 - Forward mode is subset when `directions * n_points > 2e8` or
@@ -652,8 +589,8 @@ METHOD = """\
   untimed). The wgpu rows go through the NumPy entry points, so every timed
   call includes packing the inputs, the host-to-device upload and the
   readback. The Python-driven native CPU rows include the PyO3 conversion of
-  NumPy inputs and outputs (and, for the 4x4 row, building the result arrays
-  with transmission); the Rust harness row times only the kernel call on
+  NumPy inputs and outputs (and, for the transmission row, building both
+  result arrays); the Rust harness row times only the kernel call on
   prepared buffers. The gap between the serial and rayon recursion rows
   therefore mixes thread scaling with that conversion overhead.
 - Memory, `rss`: `resource.getrusage(RUSAGE_SELF).ru_maxrss` after the runs
@@ -683,13 +620,12 @@ METHOD = """\
   (native CPU forward mode, every direction) at `small` and `medium`, and the
   native CPU reverse pass (`native-cpu-f64-vjp`'s call, untimed) at `large`
   and `10k`, where full forward mode is too costly.
-- The rayon recursion row comes from `bench/native_recursion`, a Rust harness on
+- The rayon recursion row comes from `bench/torch/native_recursion`, a Rust harness on
   `refloxide_tmm::kernel::solve_flat_recursive::<f64>`, with its own seeded
   values in the same ranges; it carries no agreement figure.
-- Threads: the native rayon contenders, the harness and the fused CPU kernels
-  of `refloxide-torch` use rayon's default pool (one thread per logical core);
-  the torch-op kernel on CPU uses torch's default intra-op thread count, given
-  above. The serial recursion row runs with `parallel=False`. Nothing was
+- Threads: the native rayon contenders, the harness and the CPU kernels of
+  `refloxide.torch` use rayon's default pool (one thread per logical core). The
+  serial recursion row runs with `parallel=False`. Nothing was
   pinned or tuned.
 - `n/a`: the contender has no such mode. `-`: no figure for this cell.
 """
@@ -710,7 +646,7 @@ def write_report(
 ):
     """Machine description, method, then one table per size; no verdict."""
     index = {(r["contender"], r["size"], r["mode"]): r for r in results}
-    lines = ["# refloxide-torch evaluation", "", *(header or _machine()), ""]
+    lines = ["# refloxide.torch evaluation", "", *(header or _machine()), ""]
     lines.append(
         METHOD.format(timeout=WORKER_TIMEOUT_S, repeats=repeats, slow=SLOW_WARMUP_S)
     )

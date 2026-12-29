@@ -81,6 +81,7 @@ nav:
   - Home: index.md
   - Guides:
       - GPU backend: guides/gpu.md
+      - PyTorch: guides/torch.md
   - Building structures:
       - Overview: guides/building_structures/index.md
       - Homogeneous slabs: guides/building_structures/homogeneous.md

@@ -17,6 +17,52 @@ from numpy.typing import NDArray
 HC_EV_ANGSTROM: float
 """``h c / e`` in eV * angstrom (exact in the 2019 SI): wavelength = hc / energy."""
 
+def points_reflectance_f32(
+    q: NDArray[np.float32],
+    stack_index: NDArray[np.int64],
+    layers: NDArray[np.float32],
+    tensor: NDArray[np.complex64],
+    energies_ev: NDArray[np.float32],
+) -> NDArray[np.float32]:
+    """``[R_pp, R_ss]`` per point on C-contiguous arrays, computed in float32.
+
+    Used by :mod:`refloxide.torch`; other callers want
+    :func:`uniaxial_reflectivity_points`.
+    """
+
+def points_reflectance_f64(
+    q: NDArray[np.float64],
+    stack_index: NDArray[np.int64],
+    layers: NDArray[np.float64],
+    tensor: NDArray[np.complex128],
+    energies_ev: NDArray[np.float64],
+) -> NDArray[np.float64]:
+    """As :func:`points_reflectance_f32`, in float64."""
+
+def points_gradient_f32(
+    q: NDArray[np.float32],
+    stack_index: NDArray[np.int64],
+    layers: NDArray[np.float32],
+    tensor: NDArray[np.complex64],
+    energies_ev: NDArray[np.float32],
+    weights: NDArray[np.float32],
+) -> tuple[NDArray[np.float32], NDArray[np.float32], NDArray[np.complex64]]:
+    """Gradient of ``sum(weights * R)`` over ``(q, layers, tensor)``, in float32.
+
+    Used by :mod:`refloxide.torch`; other callers want
+    :func:`uniaxial_reflectivity_points_vjp`.
+    """
+
+def points_gradient_f64(
+    q: NDArray[np.float64],
+    stack_index: NDArray[np.int64],
+    layers: NDArray[np.float64],
+    tensor: NDArray[np.complex128],
+    energies_ev: NDArray[np.float64],
+    weights: NDArray[np.float64],
+) -> tuple[NDArray[np.float64], NDArray[np.float64], NDArray[np.complex128]]:
+    """As :func:`points_gradient_f32`, in float64."""
+
 def general_reflectivity(
     q: NDArray[np.float64],
     layers: NDArray[np.float64],

@@ -35,7 +35,8 @@ dependencies = [
 # Install extras (pip / uv):
 #   refloxide[core]   — Rust TMM (same as bare install; includes GPU feature)
 #   refloxide[plugin] — refnx modeling / fitting stack
-#   refloxide[all]    — alias for [plugin]
+#   refloxide[torch]  — differentiable reflectance on PyTorch tensors
+#   refloxide[all]    — [plugin] and [torch]
 [project.optional-dependencies]
 core = []
 plugin = [
@@ -46,8 +47,11 @@ plugin = [
     "scipy>=1.17.1",
     "arviz>=1.1.0",
 ]
+torch = [
+    "torch>=2.6",
+]
 all = [
-    "refloxide[plugin]",
+    "refloxide[plugin,torch]",
 ]
 
 [dependency-groups]
@@ -62,7 +66,7 @@ dev = [
     "ipykernel>=7.2.0",
     "matplotlib>=3.10.9",
     "marimo>=0.23.9",
-    "refloxide[plugin]",
+    "refloxide[plugin,torch]",
 ]
 docs = [
     "mkdocs>=1.6.0",
@@ -87,6 +91,15 @@ manifest-path = "crates/refloxide-py/Cargo.toml"
 python-source = "python"
 module-name = "refloxide.rust"
 compatibility = "pypi"
+
+[tool.uv.sources]
+# CPU builds for development on Linux; the PyPI wheels bundle CUDA.
+torch = { index = "pytorch-cpu", marker = "sys_platform == 'linux'" }
+
+[[tool.uv.index]]
+name = "pytorch-cpu"
+url = "https://download.pytorch.org/whl/cpu"
+explicit = true
 
 [tool.uv]
 override-dependencies = [
@@ -152,7 +165,7 @@ exclude = [
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-pythonpath = ["python"]
+pythonpath = ["python", "bench/torch"]
 addopts = [
     "-ra",
     "-q",

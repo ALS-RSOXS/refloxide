@@ -1,4 +1,4 @@
-"""Parity of ``refloxide_torch`` with the native recursion, and its public contract.
+"""Parity of ``refloxide.torch`` with the native recursion, and its public contract.
 
 The native engine (``refloxide.rust``) is the reference on CPU in float64.
 Apple GPU cases skip when ``mps`` is unavailable.
@@ -10,10 +10,11 @@ import numpy as np
 import pytest
 import torch
 from reference import native_gradient, native_reflectance, seeded_problem, to_torch
-from refloxide_torch import _rust, uniaxial_reflectance
-from refloxide_torch._rust import wavenumber
 
-MPS = torch.backends.mps.is_available()
+from refloxide.rust import HC_EV_ANGSTROM
+from refloxide.torch import uniaxial_reflectance
+
+MPS = torch.backends.mps.is_available() and hasattr(torch.mps, "compile_shader")
 requires_mps = pytest.mark.skipif(not MPS, reason="Apple GPU (mps) unavailable")
 
 
@@ -434,7 +435,7 @@ def _lossless_interface(q: np.ndarray, beta: float) -> dict[str, np.ndarray]:
 
 def test_clamp_conventions() -> None:
     problem = seeded_problem(3, 4, 20, seed=1)
-    k0 = wavenumber(torch.tensor(problem["energies_ev"])).numpy()
+    k0 = problem["energies_ev"] * (2.0 * np.pi / HC_EV_ANGSTROM)
     above, tie = 5, 6
     problem["q"][above] = 2.5 * k0[problem["stack_index"][above]]
     problem["q"][tie] = 2.0 * k0[problem["stack_index"][tie]]
@@ -532,14 +533,15 @@ def test_edge_inputs_backward() -> None:
         pytest.param(torch.float32, "mps", marks=requires_mps),
     ],
 )
-def test_fused_matches_ops_kernel(dtype: torch.dtype, device: str) -> None:
+def test_shuffled_and_unequal_stacks_match_native(
+    dtype: torch.dtype, device: str
+) -> None:
     problem = seeded_problem(4, 6, 40, seed=0)
     perm = np.random.default_rng(11).permutation(problem["q"].size)
     shuffled = dict(problem)
     shuffled["q"] = problem["q"][perm]
     shuffled["stack_index"] = problem["stack_index"][perm]
     tol = 1e-9 if (dtype, device) == (torch.float64, "cpu") else 1e-3
-    names = ("q", "stack_index", "layers", "tensor", "energies_ev")
     cases = [(shuffled, None), (_two_row_problem(), None)]
     if device == "mps":
         # Unequal point counts per stack (40, 7, 0, 33), stack 2 empty, shuffled.
@@ -557,19 +559,15 @@ def test_fused_matches_ops_kernel(dtype: torch.dtype, device: str) -> None:
         refl = uniaxial_reflectance(**args, chunk_points=chunk_points)
         w = torch.tensor(weights, dtype=dtype, device=device)
         (w * refl).sum().backward()
-        plain = [args[name].detach() for name in names]
-        with torch.no_grad():
-            ops_refl = _rust.forward(*plain, kernel="ops")
-        ops_grads = _rust.vjp(*plain, w, None, kernel="ops")
-        pairs = [(refl.detach(), ops_refl)]
-        pairs += [
-            (args[name].grad, g) for name, g in zip(_GRAD_NAMES, ops_grads, strict=True)
-        ]
+        native = native_gradient(case, weights)
+        pairs = [(refl.detach(), native_reflectance(case))]
+        pairs += [(args[name].grad, native[name]) for name in _GRAD_NAMES]
         for got, want in pairs:
             assert got.device.type == device
-            assert got.dtype == want.dtype
-            scale = want.abs().max().item()
-            assert (got - want).abs().max().item() <= tol * scale
+            values = got.cpu().numpy()
+            assert np.abs(values - want).max() <= tol * np.abs(want).max()
+        for name in _GRAD_NAMES:
+            assert args[name].grad.dtype == args[name].dtype, name
 
     if device == "mps":
         # One stack of 10,000 film slabs against the CPU float64 fused kernel.
@@ -590,13 +588,6 @@ def test_fused_matches_ops_kernel(dtype: torch.dtype, device: str) -> None:
     empty["q"] = empty["q"][:0]
     empty["stack_index"] = empty["stack_index"][:0]
     assert uniaxial_reflectance(**empty).shape == (0, 2)
-    for kernel in ("auto", "ops"):
-        assert _rust.forward(*empty.values(), kernel=kernel).shape == (0, 2)
-    with pytest.raises(ValueError, match="kernel"):
-        _rust.forward(*empty.values(), kernel="fused")
-    plain = [empty[name] for name in names]
-    w = torch.zeros(0, 2, dtype=dtype, device=device)
-    ops_grads = _rust.vjp(*plain, w, None, kernel="ops")
     empty["q"] = empty["q"].clone()
     for name in _GRAD_NAMES:
         empty[name].requires_grad_(True)
@@ -604,13 +595,12 @@ def test_fused_matches_ops_kernel(dtype: torch.dtype, device: str) -> None:
     assert refl.shape == (0, 2)
     assert refl.device.type == device
     refl.sum().backward()
-    for name, want in zip(_GRAD_NAMES, ops_grads, strict=True):
+    for name in _GRAD_NAMES:
         got = empty[name].grad
         assert got.device.type == device, name
-        assert got.dtype == want.dtype, name
+        assert got.dtype == empty[name].dtype, name
         assert got.shape == empty[name].shape, name
         assert torch.all(got == 0), name
-        assert torch.equal(got, want), name
 
 
 @requires_mps
@@ -657,3 +647,9 @@ def test_zero_q_is_total_reflection_with_zero_gradient(
     for leaf in leaves:
         assert leaf.grad is not None
         assert torch.all(leaf.grad == 0)
+
+
+def test_device_without_a_kernel_is_rejected_by_name() -> None:
+    args = {name: t.to("meta") for name, t in _valid().items()}
+    with pytest.raises(NotImplementedError, match=r"'meta'.*cpu, mps"):
+        uniaxial_reflectance(**args)

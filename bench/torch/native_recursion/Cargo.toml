@@ -3,13 +3,13 @@ name = "native_recursion"
 version = "0.0.0"
 edition = "2021"
 publish = false
-description = "Times refloxide_tmm::kernel::solve_flat_recursive on rayon for the refloxide-torch evaluation"
+description = "Times refloxide_tmm::kernel::solve_flat_recursive on rayon for the refloxide.torch evaluation"
 
 [workspace]
 
 [dependencies]
-refloxide-tmm = { path = "../../../refloxide-tmm" }
-refloxide-core = { path = "../../../refloxide-core" }
+refloxide-tmm = { path = "../../../crates/refloxide-tmm" }
+refloxide-core = { path = "../../../crates/refloxide-core" }
 num-complex = "0.4"
 libc = "0.2"
 

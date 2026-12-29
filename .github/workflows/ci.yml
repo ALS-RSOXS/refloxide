@@ -63,6 +63,23 @@ jobs:
           files: ./coverage.xml
           fail_ci_if_error: false
 
+  torch-floor:
+    name: torch (oldest supported)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+      - name: pytest on torch 2.6
+        run: |
+          uv venv --python 3.12
+          uv pip install --index pytorch=https://download.pytorch.org/whl/cpu \
+            "torch==2.6.0+cpu" numpy pytest .
+          uv run --no-project pytest tests/test_torch.py -o pythonpath=bench/torch
+
   package:
     name: package (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
