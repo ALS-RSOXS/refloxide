@@ -15,8 +15,10 @@ import numpy as np
 from numpy.linalg import LinAlgError
 from numpy.typing import NDArray
 
+from refloxide.rust import HC_EV_ANGSTROM
+
 ##fundamental constants ##may not need these if converion to Gaussian units works (c=1)
-hc = 12398.4193  ##ev*Angstroms
+hc = HC_EV_ANGSTROM  ##ev*Angstroms
 c = 299792458.0
 mu0 = 4.0 * np.pi * 1e-7
 ep0 = 1.0 / (c**2 * mu0)

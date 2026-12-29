@@ -38,6 +38,7 @@ from refloxide import optics, tmm
 from refloxide.data import OpticalConstants
 from refloxide.instrument import ExperimentCorrections, InstrumentFieldView, energy_tag
 from refloxide.pxr.plugin.structure import compound_density
+from refloxide.rust import HC_EV_ANGSTROM
 
 type Device = Literal["cpu", "gpu"]
 """Kernel device: ``"cpu"`` (f64 4x4) or ``"gpu"`` (f32 recursion via wgpu)."""
@@ -2548,7 +2549,6 @@ class Reflectivity(NamedTuple):
     p: NDArray[np.float64]
 
 
-_HC_EV_ANGSTROM = 12398.42
 _FWHM = 2.0 * np.sqrt(2.0 * np.log(2.0))
 
 
@@ -2562,7 +2562,7 @@ def _theta_shifted_q(
     """
     if theta_offset_deg == 0.0:
         return q
-    wavelength = _HC_EV_ANGSTROM / energy_ev
+    wavelength = HC_EV_ANGSTROM / energy_ev
     arg = np.clip(q * wavelength / (4.0 * np.pi), -1.0, 1.0)
     theta_deg = np.degrees(np.arcsin(arg)) + theta_offset_deg
     return (4.0 * np.pi / wavelength) * np.sin(np.radians(theta_deg))

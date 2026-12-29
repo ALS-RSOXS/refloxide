@@ -57,6 +57,7 @@ from refloxide.model import BookendedComponent, MaterialSLD, ReflectModel
 from refloxide.objective import Objective
 from refloxide.pxr.energy.bookended import BookendedOrientationProfile
 from refloxide.pxr.energy.ooc import OocAnchor
+from refloxide.rust import HC_EV_ANGSTROM
 
 # %% Paths
 
@@ -80,7 +81,6 @@ if not ooc_csv.exists():
 ZNPC_OOC = OocAnchor.from_file(ooc_csv)
 
 ENERGY_EV = 8.04e3  # Cu-K-alpha lab source; far off any C/N/Zn/Si/O edge
-_HC_EV_ANGSTROM = 12398.42  # matches refloxide.model's own internal constant
 
 print(
     f"resonant reference fit was at {summary['energy']:.1f} eV; refitting at "
@@ -107,7 +107,7 @@ angle_deg = frame["IncidentAngle(deg)"].to_numpy()
 intensity = frame["Intensity(a.u.)"].to_numpy()
 sigma_i = frame["Sigma_I(a.u.)"].to_numpy()
 
-wavelength = _HC_EV_ANGSTROM / ENERGY_EV
+wavelength = HC_EV_ANGSTROM / ENERGY_EV
 q = (4.0 * np.pi / wavelength) * np.sin(np.radians(angle_deg))
 norm = float(intensity.max())
 r = intensity / norm

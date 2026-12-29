@@ -1061,6 +1061,7 @@ fn general_reflectivity<'py>(
 /// Registers the Python-facing module `refloxide.rust`.
 #[pymodule]
 pub fn rust(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add("HC_EV_ANGSTROM", refloxide_core::HC_EV_ANGSTROM)?;
     m.add_function(wrap_pyfunction!(uniaxial_reflectivity, m)?)?;
     m.add_function(wrap_pyfunction!(uniaxial_reflectivity_batch, m)?)?;
     m.add_function(wrap_pyfunction!(uniaxial_reflectivity_points, m)?)?;

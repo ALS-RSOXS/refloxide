@@ -448,22 +448,22 @@ def test_clamp_conventions() -> None:
     assert abs(grads["q"][tie].item() - native["q"][tie] / 2) > bound
     _assert_matches_native(grads, native)
 
-    # Total reflection on a lossless interface: R_ss is 1 analytically. At this
-    # q the kernel's R_ss before the clip is exactly 1.0 (a tie); at many other
-    # q of the same scan it rounds above 1 and is clipped, which the returned
-    # value (also 1.0) cannot show. The tie was found offline as R == 1.0 with
-    # a gradient that is not zeroed. The reference is native at beta = 1e-12:
-    # the native kernel takes the growing root at beta = 0, while at 1e-12
-    # R < 1 is not clipped and dR/dbeta is continuous in beta, its limit being
-    # the derivative of the decaying root this kernel takes at beta = 0. dR/dq
-    # is 0 at beta = 0 but O(1e-8) at 1e-12, so q is not compared.
-    q_tie = np.linspace(0.004, 0.024, 2001)[16:17]
-    point = _lossless_interface(q_tie, 0.0)
-    refl = uniaxial_reflectance(**to_torch(point, torch.float64, "cpu"))
-    assert refl[0, 1].item() == 1.0
+    # Total reflection on a lossless interface: R_ss is 1 analytically, and
+    # before the clip it rounds below, onto (a tie) or above 1 depending on q.
+    # A returned 1.0 with a gradient is a tie; clipped points have none. Which
+    # q tie is rounding, so take the first of the scan. The reference is native
+    # at beta = 1e-12, where R < 1 is not clipped and dR/dbeta has the same
+    # limit. dR/dq is 0 at beta = 0 but O(1e-8) at 1e-12, so q is not compared.
     weights = np.array([[0.0, 1.0]])
-    grads = _torch_gradient(point, weights)
-    assert grads["tensor"][0, 1, 0, 0].item() != 0
+    for q in np.linspace(0.004, 0.024, 2001)[:200]:
+        q_tie = np.array([q])
+        point = _lossless_interface(q_tie, 0.0)
+        refl = uniaxial_reflectance(**to_torch(point, torch.float64, "cpu"))
+        grads = _torch_gradient(point, weights)
+        if refl[0, 1].item() == 1.0 and grads["tensor"][0, 1, 0, 0].item() != 0:
+            break
+    else:
+        pytest.fail("no point of the scan ties at R == 1 and keeps its gradient")
     native = native_gradient(_lossless_interface(q_tie, 1e-12), weights)
     for name in ("layers", "tensor"):
         diff = np.max(np.abs(grads[name].numpy() - native[name]))

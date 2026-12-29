@@ -14,6 +14,9 @@ from typing import Literal
 import numpy as np
 from numpy.typing import NDArray
 
+HC_EV_ANGSTROM: float
+"""``h c / e`` in eV * angstrom (exact in the 2019 SI): wavelength = hc / energy."""
+
 def general_reflectivity(
     q: NDArray[np.float64],
     layers: NDArray[np.float64],

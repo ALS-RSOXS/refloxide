@@ -12,6 +12,7 @@
 use std::time::Instant;
 
 use num_complex::Complex;
+use refloxide_core::wavenumber;
 use refloxide_gpu::{GeneralPrecision, GpuContext};
 use refloxide_tmm::kernel::{solve_point_general, GeneralLayer};
 
@@ -184,7 +185,7 @@ fn main() {
         gpu.describe(),
         gpu.supports_f64()
     );
-    let k0 = 2.0 * std::f64::consts::PI / (12398.4193 / 285.0);
+    let k0 = wavenumber(285.0);
     let n_q = 200;
     let q: Vec<f64> = (0..n_q)
         .map(|i| 0.01 + (0.98 * 2.0 * k0 - 0.01) * i as f64 / (n_q - 1) as f64)

@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import numpy as np
 
+from refloxide.python import tmm as python_tmm
 from refloxide.rust import (
+    HC_EV_ANGSTROM,
     uniaxial_reflectivity,
     uniaxial_reflectivity_batch,
     uniaxial_reflectivity_points_jvp,
@@ -33,6 +35,12 @@ def _stack_arrays() -> tuple[np.ndarray, np.ndarray]:
         dtype=np.complex128,
     )
     return layers, tensor
+
+
+def test_hc_is_the_exact_si_value_everywhere() -> None:
+    exact = 6.62607015e-34 * 299792458 / 1.602176634e-19 * 1e10
+    assert abs(HC_EV_ANGSTROM / exact - 1.0) < 1e-15
+    assert python_tmm.hc == HC_EV_ANGSTROM
 
 
 def test_batch_matches_sequential() -> None:

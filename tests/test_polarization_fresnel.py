@@ -6,8 +6,8 @@ import numpy as np
 from periodictable.xsf import index_of_refraction
 
 from refloxide.model import MaterialSLD, ReflectModel
+from refloxide.rust import HC_EV_ANGSTROM
 
-_HC_EV_A = 12398.42
 _ENERGY_EV = 250.0
 
 
@@ -26,7 +26,7 @@ def test_reflectmodel_channels_match_fresnel_at_brewster():
     """``Reflectivity.p`` is physical R_pp (Brewster); ``.s`` is physical R_ss."""
     n_si = complex(index_of_refraction("Si", density=2.33, energy=_ENERGY_EV * 1e-3))
     theta_b = 90.0 - float(np.rad2deg(np.arctan(n_si.real)))
-    wavelength_a = _HC_EV_A / _ENERGY_EV
+    wavelength_a = HC_EV_ANGSTROM / _ENERGY_EV
     q = np.array(
         [(4.0 * np.pi / wavelength_a) * np.sin(np.deg2rad(theta_b))],
         dtype=np.float64,

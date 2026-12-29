@@ -33,6 +33,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   derivatives, where a vacuum film or gap gave NaN
 - **tmm:** The CPU recursion returns NaN for a NaN layer or tensor entry
   instead of `R = 1`
+- One exact `hc` (12398.419843... eV angstrom, 2019 SI) replaces three rounded
+  values, and is importable as `refloxide.rust.HC_EV_ANGSTROM`. The kernel's
+  wavelength moves by 4.4e-8 relative, so reflectance shifts slightly: most
+  near interference minima
 
 ### Performance
 

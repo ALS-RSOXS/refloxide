@@ -30,6 +30,7 @@ from refloxide.pxr.plugin.dispersive_instrument import (
     safely_setp_param,
 )
 from refloxide.pxr.plugin.model import ReflectModel, reflectivity
+from refloxide.rust import HC_EV_ANGSTROM
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
@@ -377,7 +378,7 @@ class DispersiveReflectModel:
             x_err = instrument.dq
         dq = float(np.asarray(x_err).flat[0])
         slabs, tensor = self._stack_arrays(energy_ev, instrument)
-        wavelength = 12398.42 / float(energy_ev)
+        wavelength = HC_EV_ANGSTROM / float(energy_ev)
         x = np.asarray(x, dtype=np.float64)
         _x, qvals, qvals_1, qvals_2 = self._resolve_q_grids(
             x, wavelength, pol_use, instrument
@@ -439,7 +440,7 @@ class DispersiveReflectModel:
         """Return ``(R_p - R_s) / (R_p + R_s)`` with per-channel theta offsets."""
         energy_ev = float(self._active_energy if energy is None else energy)
         instrument = resolve_instrument(self, energy_ev)
-        wavelength = 12398.42 / energy_ev
+        wavelength = HC_EV_ANGSTROM / energy_ev
         x = np.asarray(x, dtype=np.float64)
         q_s = self._q_with_theta_offset(x, wavelength, instrument.theta_offset_s)
         q_p = self._q_with_theta_offset(x, wavelength, instrument.theta_offset_p)

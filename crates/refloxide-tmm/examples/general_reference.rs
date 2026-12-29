@@ -13,6 +13,7 @@
 //! ```
 
 use num_complex::Complex;
+use refloxide_core::wavenumber;
 use refloxide_tmm::kernel::{solve_point_general, GeneralLayer};
 type C = Complex<f64>;
 fn rot(theta: f64, phi: f64, psi: f64) -> [[f64; 3]; 3] {
@@ -131,7 +132,7 @@ fn main() {
             v
         }),
     ];
-    let k0 = 2.0 * std::f64::consts::PI / (12398.4193 / 285.0);
+    let k0 = wavenumber(285.0);
     println!("K {k0:e}");
     for (si_, (name, st)) in stacks.iter().enumerate() {
         println!("N {si_} {name}");

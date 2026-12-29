@@ -36,7 +36,11 @@ from refloxide.pxr.plugin.dispersive_instrument import (
     resolve_instrument,
 )
 from refloxide.pxr.plugin.model import _smeared_reflectivity
-from refloxide.rust import uniaxial_reflectivity, uniaxial_reflectivity_batch
+from refloxide.rust import (
+    HC_EV_ANGSTROM,
+    uniaxial_reflectivity,
+    uniaxial_reflectivity_batch,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -124,7 +128,7 @@ def _smeared_channel_reflectivity(
 ) -> np.ndarray:
     _x, qvals, _qvals_1, _qvals_2 = _resolve_q_grids(
         np.asarray(q, dtype=np.float64),
-        12398.42 / float(energy_ev),
+        HC_EV_ANGSTROM / float(energy_ev),
         pol,
         instrument,
     )
@@ -296,7 +300,7 @@ class CompiledReflectivityModel:
         for energy in unique:
             instrument = resolve_instrument(self, energy)
             instruments[energy] = instrument
-            wavelength = 12398.42 / energy
+            wavelength = HC_EV_ANGSTROM / energy
             _x, qvals, _q1, _q2 = _resolve_q_grids(
                 q_base.copy(),
                 wavelength,
