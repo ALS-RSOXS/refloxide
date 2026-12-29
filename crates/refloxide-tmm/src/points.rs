@@ -5,8 +5,8 @@
 //! are read in place, the recursion runs in their precision and results are
 //! written to the caller's buffers.
 //!
-//! Points are grouped by stack (a stable counting sort) and run on rayon's
-//! global pool. Each stack's kernel records are built inside its task and live
+//! Points are grouped by stack (a stable counting sort) and run on
+//! rayon's pool, or on the calling thread alone. Each stack's kernel records are built inside its task and live
 //! only while its points are solved; the reverse pass sums gradient rows per
 //! chunk of a stack's points in a fixed order, so results do not depend on
 //! scheduling and no memory grows as points times layers.
@@ -16,7 +16,11 @@ use rayon::prelude::*;
 use refloxide_core::error::{RefloxideError, Result};
 use refloxide_core::{LayerCoeffs, Real, HC_EV_ANGSTROM};
 
-use crate::kernel::{hoist_layers, solve_point_hoisted, solve_point_recursive_vjp, LayerGrad};
+use crate::kernel::{
+    hoist_layers, solve_kz_hoisted, solve_kz_recursive_vjp, solve_point_hoisted,
+    solve_point_recursive_vjp, LayerGrad,
+};
+use crate::parallel::install;
 
 /// Smallest number of points one task of a stack's reverse pass handles.
 const MIN_CHUNK: usize = 16;
@@ -36,6 +40,11 @@ pub struct PointInputs<'a, T: Real> {
     pub energies_ev: &'a [T],
     /// Layers per stack, fronting and backing included; at least two.
     pub n_rows: usize,
+    /// Whether `|q / 2|` is limited to `k0`. If not, points past it get the
+    /// analytic continuation of the recursion.
+    pub clamp: bool,
+    /// Whether to run on rayon's pool instead of the calling thread.
+    pub parallel: bool,
 }
 
 impl<'a, T: Real> PointInputs<'a, T> {
@@ -175,16 +184,33 @@ pub fn reflectance<T: Real>(inputs: PointInputs<'_, T>, refl: &mut [T]) -> Resul
     check_len("refl", refl.len(), 2 * inputs.q.len())?;
     let v = inputs.group()?;
     let mut sorted = vec![[T::zero(); 2]; inputs.q.len()];
-    runs(&mut sorted, &v.start)
-        .into_par_iter()
-        .filter(|(_, out)| !out.is_empty())
-        .for_each(|(s, out)| {
-            let k0 = v.k0(s);
-            let hoisted = hoist_layers(k0, &v.coeffs(s));
+    let solve = |(s, out): (usize, &mut [[T; 2]])| {
+        let k0 = v.k0(s);
+        let hoisted = hoist_layers(k0, &v.coeffs(s));
+        let point = |(o, &i): (&mut [T; 2], &usize)| {
+            *o = if inputs.clamp {
+                solve_point_hoisted(inputs.q[i], k0, &hoisted)
+            } else {
+                solve_kz_hoisted(inputs.q[i] * T::lit(0.5), &hoisted)
+            };
+        };
+        if inputs.parallel {
             out.par_iter_mut()
                 .zip(v.points(s).par_iter())
-                .for_each(|(o, &i)| *o = solve_point_hoisted(inputs.q[i], k0, &hoisted));
-        });
+                .for_each(point);
+        } else {
+            out.iter_mut().zip(v.points(s)).for_each(point);
+        }
+    };
+    let stacks = runs(&mut sorted, &v.start)
+        .into_iter()
+        .filter(|(_, out)| !out.is_empty());
+    if inputs.parallel {
+        let stacks: Vec<_> = stacks.collect();
+        install(|| stacks.into_par_iter().for_each(solve));
+    } else {
+        stacks.for_each(solve);
+    }
     for (r, &i) in sorted.iter().zip(&v.order) {
         refl[2 * i..2 * i + 2].copy_from_slice(r);
     }
@@ -194,7 +220,7 @@ pub fn reflectance<T: Real>(inputs: PointInputs<'_, T>, refl: &mut [T]) -> Resul
 /// Gradient buffers of [`gradient`], each shaped like its input.
 #[derive(Debug)]
 pub struct PointGrads<'a, T: Real> {
-    /// `dL/dq`, length `P`; zero where `|q / 2| > k0`.
+    /// `dL/dq`, length `P`; zero where a clamp acts.
     pub q: &'a mut [T],
     /// Columns 0 (thickness) and 3 (sigma) are written, length `S * n_rows * 4`.
     pub layers: &'a mut [T],
@@ -223,58 +249,74 @@ pub fn gradient<T: Real + Default>(
     let v = inputs.group()?;
     let (layer_rows, tensor_rows) = (grads.layers, grads.tensor);
     let mut sorted = vec![T::zero(); n_points];
-    let threads = rayon::current_num_threads().max(1);
-    runs(&mut sorted, &v.start)
-        .into_par_iter()
-        .zip(layer_rows.par_chunks_mut(n * 4))
-        .zip(tensor_rows.par_chunks_mut(n * 9))
-        .filter(|(((_, out), _), _)| !out.is_empty())
-        .for_each(|(((s, out), layer_row), tensor_row)| {
-            let k0 = v.k0(s);
-            let coeffs = v.coeffs(s);
-            let points = v.points(s);
-            let chunk = points.len().div_ceil(4 * threads).max(MIN_CHUNK);
-            let partial: Vec<Vec<LayerGrad<T>>> = out
-                .par_chunks_mut(chunk)
+    let threads = if inputs.parallel {
+        install(rayon::current_num_threads)
+    } else {
+        1
+    };
+    type Item<'s, T> = (((usize, &'s mut [T]), &'s mut [T]), &'s mut [Complex<T>]);
+    let solve = |(((s, out), layer_row), tensor_row): Item<'_, T>| {
+        let k0 = v.k0(s);
+        let coeffs = v.coeffs(s);
+        let points = v.points(s);
+        let chunk = points.len().div_ceil(4 * threads).max(MIN_CHUNK);
+        let part = |(out, points): (&mut [T], &[usize])| {
+            let mut grad = vec![LayerGrad::default(); n];
+            let mut scratch = Vec::with_capacity(n);
+            for (o, &i) in out.iter_mut().zip(points) {
+                let (q, w) = (inputs.q[i], [weights[2 * i], weights[2 * i + 1]]);
+                *o = if inputs.clamp {
+                    solve_point_recursive_vjp(q, k0, &coeffs, w, &mut scratch, &mut grad).1
+                } else {
+                    let half = T::lit(0.5);
+                    let kz = q * half;
+                    solve_kz_recursive_vjp(kz, k0, &coeffs, w, &mut scratch, &mut grad).1 * half
+                };
+            }
+            grad
+        };
+        let partial: Vec<Vec<LayerGrad<T>>> = if inputs.parallel {
+            out.par_chunks_mut(chunk)
                 .zip(points.par_chunks(chunk))
-                .map(|(out, points)| {
-                    let mut grad = vec![LayerGrad::default(); n];
-                    let mut scratch = Vec::with_capacity(n);
-                    for (o, &i) in out.iter_mut().zip(points) {
-                        let w = [weights[2 * i], weights[2 * i + 1]];
-                        let (_, dq) = solve_point_recursive_vjp(
-                            inputs.q[i],
-                            k0,
-                            &coeffs,
-                            w,
-                            &mut scratch,
-                            &mut grad,
-                        );
-                        *o = dq;
-                    }
-                    grad
-                })
-                .collect();
-            let mut parts = partial.into_iter();
-            let Some(mut total) = parts.next() else {
-                return;
-            };
-            for part in parts {
-                add_rows(&mut total, &part);
+                .map(part)
+                .collect()
+        } else {
+            out.chunks_mut(chunk)
+                .zip(points.chunks(chunk))
+                .map(part)
+                .collect()
+        };
+        let mut parts = partial.into_iter();
+        let Some(mut total) = parts.next() else {
+            return;
+        };
+        for part in parts {
+            add_rows(&mut total, &part);
+        }
+        let minus4 = T::lit(-4.0);
+        for (j, g) in total.iter().enumerate() {
+            let row = &mut layer_row[j * 4..j * 4 + 4];
+            if j != 0 && j + 1 != n {
+                row[0] = g.thickness;
             }
-            let minus4 = T::lit(-4.0);
-            for (j, g) in total.iter().enumerate() {
-                let row = &mut layer_row[j * 4..j * 4 + 4];
-                if j != 0 && j + 1 != n {
-                    row[0] = g.thickness;
-                }
-                if j != 0 {
-                    row[3] = g.sigma;
-                }
-                tensor_row[j * 9] = g.chi_o * minus4;
-                tensor_row[j * 9 + 8] = g.chi_e * minus4;
+            if j != 0 {
+                row[3] = g.sigma;
             }
-        });
+            tensor_row[j * 9] = g.chi_o * minus4;
+            tensor_row[j * 9 + 8] = g.chi_e * minus4;
+        }
+    };
+    let stacks = runs(&mut sorted, &v.start)
+        .into_iter()
+        .zip(layer_rows.chunks_mut(n * 4))
+        .zip(tensor_rows.chunks_mut(n * 9))
+        .filter(|(((_, out), _), _)| !out.is_empty());
+    if inputs.parallel {
+        let stacks: Vec<_> = stacks.collect();
+        install(|| stacks.into_par_iter().for_each(solve));
+    } else {
+        stacks.for_each(solve);
+    }
 
     for (&g, &i) in sorted.iter().zip(&v.order) {
         grads.q[i] = g;

@@ -78,7 +78,7 @@ jobs:
           uv venv --python 3.12
           uv pip install --index-url https://download.pytorch.org/whl/cpu "torch==2.6.0+cpu"
           uv pip install numpy pytest .
-          uv run --no-project pytest tests/test_torch.py -o pythonpath=bench/torch
+          uv run --no-project pytest tests/test_torch.py tests/test_torch_slab.py -o pythonpath=bench/torch
 
   package:
     name: package (${{ matrix.os }})

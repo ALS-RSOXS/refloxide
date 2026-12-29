@@ -17,6 +17,8 @@
 use num_complex::Complex;
 use rayon::prelude::*;
 
+use crate::parallel::install;
+
 use refloxide_core::error::{RefloxideError, Result};
 pub use refloxide_core::{LayerCoeffs, Real};
 
@@ -25,7 +27,7 @@ mod general;
 mod rmatrix;
 mod tangent;
 
-pub use adjoint::{solve_point_recursive_vjp, LayerGrad};
+pub use adjoint::{solve_kz_recursive_vjp, solve_point_recursive_vjp, LayerGrad};
 pub use general::{solve_point_general, GeneralLayer};
 pub use rmatrix::solve_point_rmatrix;
 pub use tangent::solve_point_recursive_jvp;
@@ -158,7 +160,7 @@ pub fn solve_point_rt<T: Real>(q: T, k0: T, layers: &[RecursiveLayer<T>]) -> Poi
 /// Reflectance in the [`PointResult`] packing, `[[R_pp, 0], [0, R_ss]]`.
 pub fn solve_point_recursive<T: Real>(q: T, k0: T, layers: &[LayerCoeffs<T>]) -> [[T; 2]; 2] {
     let k0sq = k0 * k0;
-    let r = recurse(q, k0, layers.len(), |j| {
+    let r = recurse(clamped_kz(q, k0), layers.len(), |j| {
         RecursiveLayer::new(
             k0sq,
             &layers[j.saturating_sub(1)],
@@ -194,11 +196,20 @@ pub fn csqrt<T: Real>(z: Complex<T>) -> Complex<T> {
     }
 }
 
+/// `(exp(a), exp(b))`, evaluated once when the exponents agree, as they do for
+/// the two polarizations between isotropic layers.
+#[inline(always)]
+fn exp_pair<T: Real>(a: Complex<T>, b: Complex<T>) -> (Complex<T>, Complex<T>) {
+    let e = a.exp();
+    (e, if a == b { e } else { b.exp() })
+}
+
 /// q-independent quantities of one layer row and the interface above it.
 ///
 /// Built by [`hoist_layers`] once per stack and energy so the per-point
 /// recursion ([`solve_point_hoisted`]) is left with two square roots, four
-/// exponentials and four divisions per interface. Row `0` (the fronting)
+/// exponentials and four divisions per interface, or half the roots and
+/// exponentials between isotropic layers. Row `0` (the fronting)
 /// has no interface above it; its interface fields are unused.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct RecursiveLayer<T: Real> {
@@ -259,7 +270,11 @@ impl<T: Real> RecursiveLayer<T> {
     fn modes(&self, kzv2: T) -> RecursiveModes<T> {
         let x_e = Complex::new(self.a_e.re + kzv2, self.a_e.im);
         let k_o = csqrt(Complex::new(self.a_o.re + kzv2, self.a_o.im));
-        let k_e = csqrt(self.one_nu * x_e) * self.inv_one_nu;
+        let k_e = if self.a_o == self.a_e {
+            k_o
+        } else {
+            csqrt(self.one_nu * x_e) * self.inv_one_nu
+        };
         RecursiveModes {
             k_o,
             k_e,
@@ -296,7 +311,21 @@ pub fn hoist_layers<T: Real>(k0: T, layers: &[LayerCoeffs<T>]) -> Vec<RecursiveL
 /// # Returns
 /// `[R_pp, R_ss]`, each clamped to at most one.
 pub fn solve_point_hoisted<T: Real>(q: T, k0: T, layers: &[RecursiveLayer<T>]) -> [T; 2] {
-    recurse(q, k0, layers.len(), |j| layers[j])
+    recurse(clamped_kz(q, k0), layers.len(), |j| layers[j])
+}
+
+/// [`solve_point_hoisted`] at a given vacuum `kz`, which may exceed `k0`.
+///
+/// Past `k0` no angle of incidence is real; the result is the analytic
+/// continuation of the recursion in `kz`.
+pub fn solve_kz_hoisted<T: Real>(kz: T, layers: &[RecursiveLayer<T>]) -> [T; 2] {
+    recurse(kz, layers.len(), |j| layers[j])
+}
+
+/// `q / 2` limited to the wavenumber `k0`.
+#[inline(always)]
+fn clamped_kz<T: Real>(q: T, k0: T) -> T {
+    (q * T::lit(0.5)).max(-k0).min(k0)
 }
 
 /// Mode quantities of one layer at one q-point.
@@ -353,10 +382,11 @@ fn fresnel<T: Real>(
 ) -> ([Complex<T>; 2], [Complex<T>; 2]) {
     let one = Complex::new(T::one(), T::zero());
     let inv_k = one / (ma.k_o + mb.k_o);
-    let r_s = lb.d_o * inv_k * inv_k * (ma.k_o * mb.k_o * lb.s2).exp();
+    let (rough_s, rough_p) = exp_pair(ma.k_o * mb.k_o * lb.s2, ma.k_e * mb.k_e * lb.s2);
+    let r_s = lb.d_o * inv_k * inv_k * rough_s;
     let num = lb.d_e + ma.x_e * lb.pi - mb.x_e * la.pi;
     let inv_z = one / (ma.z + mb.z);
-    let r_p = num * lb.inv_pp * inv_z * inv_z * (ma.k_e * mb.k_e * lb.s2).exp();
+    let r_p = num * lb.inv_pp * inv_z * inv_z * rough_p;
     ([r_s, r_p], [inv_k, inv_z])
 }
 
@@ -365,12 +395,11 @@ fn fresnel<T: Real>(
 /// `row` is called once per row, from the backing up, so callers can either
 /// index hoisted records or build them on the fly without allocating.
 #[inline(always)]
-fn recurse<T: Real, F: Fn(usize) -> RecursiveLayer<T>>(q: T, k0: T, n: usize, row: F) -> [T; 2] {
-    let kz = (q * T::lit(0.5)).max(-k0).min(k0);
+fn recurse<T: Real, F: Fn(usize) -> RecursiveLayer<T>>(kz: T, n: usize, row: F) -> [T; 2] {
     let kzv2 = kz * kz;
     let one = Complex::new(T::one(), T::zero());
-    // `exp(2 i k d)` for the propagation through row `l`.
-    let phase = |k: Complex<T>, two_d: T| Complex::new(-k.im * two_d, k.re * two_d).exp();
+    // `2 i k d` for the propagation through row `l`.
+    let turn = |k: Complex<T>, two_d: T| Complex::new(-k.im * two_d, k.re * two_d);
 
     let mut lb = row(n - 1);
     let mut mb = lb.modes(kzv2);
@@ -382,8 +411,9 @@ fn recurse<T: Real, F: Fn(usize) -> RecursiveLayer<T>>(q: T, k0: T, n: usize, ro
         la = row(j - 1);
         ma = la.modes(kzv2);
         let ([r_s, r_p], _) = fresnel(&la, &ma, &lb, &mb);
-        let ys = x_s * phase(mb.k_o, lb.two_d);
-        let yp = x_p * phase(mb.k_e, lb.two_d);
+        let (phase_s, phase_p) = exp_pair(turn(mb.k_o, lb.two_d), turn(mb.k_e, lb.two_d));
+        let ys = x_s * phase_s;
+        let yp = x_p * phase_p;
         x_s = (r_s + ys) / (one + r_s * ys);
         x_p = (r_p + yp) / (one + r_p * yp);
     }
@@ -454,7 +484,7 @@ pub fn solve_flat<T: Real>(
     };
     let total = k0.len() * n_q;
     Ok(if parallel {
-        (0..total).into_par_iter().map(solve).collect()
+        install(|| (0..total).into_par_iter().map(solve).collect())
     } else {
         (0..total).map(solve).collect()
     })
@@ -487,9 +517,11 @@ pub fn solve_flat_recursive<T: Real>(
     // Records are hoisted inside each stack's task, so only the stacks being
     // solved at the moment hold them.
     if parallel {
-        out.par_chunks_mut(n_q)
-            .zip(layers.par_chunks_exact(n_layers).zip(k0))
-            .for_each(|(chunk, (stack, &k))| solve_stack_hoisted(q, k, stack, chunk, true));
+        install(|| {
+            out.par_chunks_mut(n_q)
+                .zip(layers.par_chunks_exact(n_layers).zip(k0))
+                .for_each(|(chunk, (stack, &k))| solve_stack_hoisted(q, k, stack, chunk, true));
+        });
     } else {
         let stacks = layers.chunks_exact(n_layers).zip(k0);
         for (chunk, (stack, &k)) in out.chunks_mut(n_q).zip(stacks) {
@@ -513,7 +545,7 @@ pub(crate) fn solve_stack_hoisted<T: Real>(
     let hoisted = hoist_layers(k0, stack);
     let solve = |(o, &qi): (&mut [T; 2], &T)| *o = solve_point_hoisted(qi, k0, &hoisted);
     if parallel {
-        out.par_iter_mut().zip(q).for_each(solve);
+        install(|| out.par_iter_mut().zip(q).for_each(solve));
     } else {
         out.iter_mut().zip(q).for_each(solve);
     }
@@ -555,7 +587,7 @@ pub fn solve_flat_rmatrix<T: Real>(
     };
     let total = k0.len() * n_q;
     if parallel {
-        (0..total).into_par_iter().map(solve).collect()
+        install(|| (0..total).into_par_iter().map(solve).collect())
     } else {
         (0..total).map(solve).collect()
     }

@@ -16,7 +16,7 @@
 
 use num_complex::Complex;
 
-use super::{clip, csqrt, grazing_reflectance, vanishes, LayerCoeffs, Real};
+use super::{clip, csqrt, exp_pair, grazing_reflectance, vanishes, LayerCoeffs, Real};
 
 /// Gradient of `L` with respect to one layer record.
 ///
@@ -96,7 +96,11 @@ fn modes<T: Real>(l: &LayerCoeffs<T>, kzv2: T, k0sq: T) -> Modes<T> {
     let one_nu = one + (l.chi_e - l.chi_o) / e_o;
     let x_e = l.chi_e * k0sq + kzv2;
     let k_o = csqrt(l.chi_o * k0sq + kzv2);
-    let k_e = csqrt(one_nu * x_e) / one_nu;
+    let k_e = if l.chi_o == l.chi_e {
+        k_o
+    } else {
+        csqrt(one_nu * x_e) / one_nu
+    };
     Modes {
         e_o,
         one_nu,
@@ -120,10 +124,11 @@ fn interface<T: Real>(
     let one = Complex::new(T::one(), T::zero());
     let s2 = T::lit(-2.0) * lb.sigma * lb.sigma;
     let s = ma.k_o + mb.k_o;
-    let c_s = (ma.k_o * mb.k_o * s2).exp() * k0sq / (s * s);
+    let (rough_s, rough_p) = exp_pair(ma.k_o * mb.k_o * s2, ma.k_e * mb.k_e * s2);
+    let c_s = rough_s * k0sq / (s * s);
     let num = (la.chi_e - lb.chi_e) * k0sq + ma.x_e * mb.pi - mb.x_e * ma.pi;
     let z = ma.z + mb.z;
-    let c_p = (ma.k_e * mb.k_e * s2).exp() / ((one + ma.pi) * (one + mb.pi) * z * z);
+    let c_p = rough_p / ((one + ma.pi) * (one + mb.pi) * z * z);
     Interface {
         r_s: (la.chi_o - lb.chi_o) * c_s,
         r_p: num * c_p,
@@ -134,10 +139,11 @@ fn interface<T: Real>(
     }
 }
 
-/// `exp(2 i k d)` with `two_d = 2 d`.
+/// `exp(2 i k d)` of both polarizations with `two_d = 2 d`.
 #[inline(always)]
-fn phase<T: Real>(k: Complex<T>, two_d: T) -> Complex<T> {
-    Complex::new(-k.im * two_d, k.re * two_d).exp()
+fn phases<T: Real>(m: &Modes<T>, two_d: T) -> (Complex<T>, Complex<T>) {
+    let turn = |k: Complex<T>| Complex::new(-k.im * two_d, k.re * two_d);
+    exp_pair(turn(m.k_o), turn(m.k_e))
 }
 
 /// Pulls a finished mode adjoint back to the layer's `chi` and to `kzv2`.
@@ -201,6 +207,27 @@ pub fn solve_point_recursive_vjp<T: Real>(
     scratch: &mut Vec<[Complex<T>; 2]>,
     grad: &mut [LayerGrad<T>],
 ) -> ([T; 2], T) {
+    let half = q * T::lit(0.5);
+    let kz = half.max(-k0).min(k0);
+    let (r, dkz) = solve_kz_recursive_vjp(kz, k0, layers, weights, scratch, grad);
+    let dq = if half.abs() > k0 {
+        T::zero()
+    } else {
+        dkz * T::lit(0.5)
+    };
+    (r, dq)
+}
+
+/// [`solve_point_recursive_vjp`] at a given vacuum `kz`, which may exceed `k0`
+/// (see [`super::solve_kz_hoisted`]); returns `dL/dkz` instead of `dL/dq`.
+pub fn solve_kz_recursive_vjp<T: Real>(
+    kz: T,
+    k0: T,
+    layers: &[LayerCoeffs<T>],
+    weights: [T; 2],
+    scratch: &mut Vec<[Complex<T>; 2]>,
+    grad: &mut [LayerGrad<T>],
+) -> ([T; 2], T) {
     let n = layers.len();
     debug_assert!(n >= 2, "at least fronting and backing rows");
     debug_assert!(grad.len() >= n, "grad shorter than layers");
@@ -210,9 +237,6 @@ pub fn solve_point_recursive_vjp<T: Real>(
     if scratch.len() < n {
         scratch.resize(n, [zero; 2]);
     }
-    let half = q * T::lit(0.5);
-    let clamped = half.abs() > k0;
-    let kz = half.max(-k0).min(k0);
     let (kzv2, k0sq) = (kz * kz, k0 * k0);
     // Propagation through row `i`; the backing has none.
     let two_d = |i: usize| {
@@ -232,7 +256,8 @@ pub fn solve_point_recursive_vjp<T: Real>(
         let f = interface(&layers[i - 1], &ma, &layers[i], &mb, k0sq);
         scratch[i] = [x_s, x_p];
         let (u_s, u_p) = if i + 1 < n {
-            (x_s * phase(mb.k_o, two_d(i)), x_p * phase(mb.k_e, two_d(i)))
+            let (ph_s, ph_p) = phases(&mb, two_d(i));
+            (x_s * ph_s, x_p * ph_p)
         } else {
             (zero, zero)
         };
@@ -278,7 +303,7 @@ pub fn solve_point_recursive_vjp<T: Real>(
         let f = interface(la, &ma, lb, &mb, k0sq);
         let d2 = two_d(i);
         let (ph_s, ph_p) = if i + 1 < n {
-            (phase(mb.k_o, d2), phase(mb.k_e, d2))
+            phases(&mb, d2)
         } else {
             (zero, zero)
         };
@@ -332,12 +357,8 @@ pub fn solve_point_recursive_vjp<T: Real>(
         &mut grad[n - 1],
         &mut kzv2_bar,
     );
-    let dq = if clamped {
-        T::zero()
-    } else {
-        two * kzv2_bar.re * kz
-    };
-    ([clip(r_pp), clip(r_ss)], dq)
+    let dkz = T::lit(4.0) * kzv2_bar.re * kz;
+    ([clip(r_pp), clip(r_ss)], dkz)
 }
 
 #[cfg(test)]
