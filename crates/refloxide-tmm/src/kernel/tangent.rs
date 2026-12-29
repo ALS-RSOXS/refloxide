@@ -10,13 +10,14 @@
 //! single-precision GPU path.
 //!
 //! The clamp `R <= 1` is treated as inactive (its derivative is not
-//! propagated), matching the value path wherever `R < 1`.
+//! propagated), matching the value path wherever `R < 1`. Where the fronting
+//! `kz` is zero (vacuum at `q = 0`), `R = 1` and every derivative is zero.
 
 use std::ops::{Add, Div, Mul, Neg, Sub};
 
 use num_complex::Complex;
 
-use super::{csqrt, LayerCoeffs, Real};
+use super::{csqrt, grazing_reflectance, vanishes, LayerCoeffs, Real};
 
 /// Complex dual number `v + eps t` with `eps^2 = 0`.
 #[derive(Debug, Clone, Copy)]
@@ -208,6 +209,19 @@ pub fn solve_point_recursive_jvp<T: Real>(
     };
     let (r_pp, dr_pp) = clip(r_pp, dr_pp);
     let (r_ss, dr_ss) = clip(r_ss, dr_ss);
+    // `below` holds the fronting's modes once the loop is done.
+    let (r_pp, dr_pp) = if vanishes(below.k_e.v) {
+        let r = grazing_reflectance(layers.iter().map(|l| l.chi_e));
+        (r, T::zero())
+    } else {
+        (r_pp, dr_pp)
+    };
+    let (r_ss, dr_ss) = if vanishes(below.k_o.v) {
+        let r = grazing_reflectance(layers.iter().map(|l| l.chi_o));
+        (r, T::zero())
+    } else {
+        (r_ss, dr_ss)
+    };
     ([r_pp, r_ss], [dr_pp, dr_ss])
 }
 

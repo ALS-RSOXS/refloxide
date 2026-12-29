@@ -267,6 +267,39 @@ struct RecursiveModes<T: Real> {
     x_e: Complex<T>,
 }
 
+/// Whether a fronting mode carries no normal wavevector (vacuum at `q = 0`).
+///
+/// Tests `|k|^2`, so a `k` whose square underflows counts as zero too: the
+/// interface formulas divide by such squares.
+#[inline(always)]
+fn vanishes<T: Real>(k: Complex<T>) -> bool {
+    k.norm_sqr() == T::zero()
+}
+
+/// Reflectance of one channel when its fronting wavevector [`vanishes`].
+///
+/// The top coefficient is then exactly `-1`, so `R = 1` whatever the rows
+/// below hold, with zero derivatives; a stack of vacuum alone gives `0`.
+/// `chi` yields the channel's susceptibility per row.
+#[cold]
+fn grazing_reflectance<T: Real>(mut chi: impl Iterator<Item = Complex<T>>) -> T {
+    if chi.any(|c| c != Complex::new(T::zero(), T::zero())) {
+        T::one()
+    } else {
+        T::zero()
+    }
+}
+
+/// `min(r, 1)` that keeps NaN, which `Float::min` would turn into `1`.
+#[inline(always)]
+fn clip<T: Real>(r: T) -> T {
+    if r > T::one() {
+        T::one()
+    } else {
+        r
+    }
+}
+
 /// Bottom-up Parratt recursion over `n` rows supplied by `row(j)`.
 ///
 /// `row` is called once per row, from the backing up, so callers can either
@@ -306,7 +339,14 @@ fn recurse<T: Real, F: Fn(usize) -> RecursiveLayer<T>>(q: T, k0: T, n: usize, ro
         x_s = (r_s + ys) / (one + r_s * ys);
         x_p = (r_p + yp) / (one + r_p * yp);
     }
-    [x_p.norm_sqr().min(T::one()), x_s.norm_sqr().min(T::one())]
+    let mut r = [clip(x_p.norm_sqr()), clip(x_s.norm_sqr())];
+    if vanishes(ma.k_e) {
+        r[0] = grazing_reflectance((0..n).map(|j| row(j).a_e));
+    }
+    if vanishes(ma.k_o) {
+        r[1] = grazing_reflectance((0..n).map(|j| row(j).a_o));
+    }
+    r
 }
 
 /// Ordinary and extraordinary `kz` plus `X_e = chi_e k0^2 + (q/2)^2`.

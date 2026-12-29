@@ -186,22 +186,10 @@ def test_gpu_points_vjp_matches_cpu(require_gpu: None) -> None:
     _assert_vjp_close(cpu, gpu, 1e-3)
     assert np.all(gpu[2][2] == 0.0) and np.all(gpu[3][2] == 0.0)
 
-    # A point at q = 0 (kz = 0 in the vacuum fronting) stays finite. There
-    # R = 1 exactly, so whether its gradient passes the R > 1 clip is decided
-    # by rounding; only the fronting's tensor row depends on it.
+    # A point at q = 0 (kz = 0 in the vacuum fronting) has R = 1 and no gradient.
     problem["q"][0] = 0.0
     cpu, gpu = _vjp_both(problem, weights)
-    assert all(np.all(np.isfinite(g)) for g in gpu)
-    front_cpu, front_gpu = cpu[3][:, 0].copy(), gpu[3][:, 0].copy()
-    cpu[3][:, 0] = gpu[3][:, 0] = 0.0
     _assert_vjp_close(cpu, gpu, 1e-3)
-    others = np.arange(len(counts)) != problem["stack_index"][0]
-    np.testing.assert_allclose(
-        front_gpu[others],
-        front_cpu[others],
-        rtol=0,
-        atol=1e-3 * np.abs(front_cpu).max(),
-    )
 
     # Two rows: fronting and backing only.
     two = _seeded_points([6, 3], n_film=0, seed=13)

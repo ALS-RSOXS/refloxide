@@ -170,6 +170,21 @@ fn finish(l: Layer, m: Modes, a: Adj, k0sq: f32, g: u32) -> vec2<f32> {
     return a_bar + x_e_bar;
 }
 
+// (p, s) reflectance when the fronting kz is zero (vacuum at q = 0): the top
+// coefficient is -1, so R = 1, or 0 if every row is vacuum.
+fn grazing(base: u32, n: u32) -> vec2<f32> {
+    var r = vec2<f32>(0.0, 0.0);
+    for (var j = 0u; j < n; j = j + 1u) {
+        if (any(layers[base + j].chi_e != vec2<f32>(0.0, 0.0))) {
+            r.x = 1.0;
+        }
+        if (any(layers[base + j].chi_o != vec2<f32>(0.0, 0.0))) {
+            r.y = 1.0;
+        }
+    }
+    return r;
+}
+
 @compute @workgroup_size(64)
 fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let t = gid.x + gid.y * params.row_pitch;
@@ -217,14 +232,28 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             lb = la;
             mb = ma;
         }
-        let r_pp = dot(x_p, x_p);
-        let r_ss = dot(x_s, x_s);
+        var r_pp = dot(x_p, x_p);
+        var r_ss = dot(x_s, x_s);
+        // mb holds the fronting's modes here. With kz = 0 there, R is
+        // constant and the channel passes no gradient.
+        let dead_p = dot(mb.k_e, mb.k_e) == 0.0;
+        let dead_s = dot(mb.k_o, mb.k_o) == 0.0;
+        if (dead_p) {
+            r_pp = grazing(base, n).x;
+        }
+        if (dead_s) {
+            r_ss = grazing(base, n).y;
+        }
+        if (dead_p && dead_s) {
+            point_out[idx] = vec4<f32>(r_pp, r_ss, 0.0, 0.0);
+            continue;
+        }
         var xb_s = ZERO;
-        if (!(r_ss > 1.0)) {
+        if (!(dead_s || r_ss > 1.0)) {
             xb_s = conj(x_s) * p.z;
         }
         var xb_p = ZERO;
-        if (!(r_pp > 1.0)) {
+        if (!(dead_p || r_pp > 1.0)) {
             xb_p = conj(x_p) * p.y;
         }
 

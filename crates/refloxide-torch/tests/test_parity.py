@@ -625,3 +625,35 @@ def test_mps_backward() -> None:
         assert torch.all(torch.isfinite(values)), name
         scale = cpu[name].abs().max()
         assert (values - cpu[name]).abs().max() <= 1e-4 * scale, name
+
+
+@pytest.mark.parametrize(
+    ("dtype", "device"),
+    [
+        (torch.float64, "cpu"),
+        (torch.float32, "cpu"),
+        pytest.param(torch.float32, "mps", marks=requires_mps),
+    ],
+)
+@pytest.mark.parametrize("gap", [False, True], ids=["vacuum film", "vacuum gap"])
+def test_zero_q_is_total_reflection_with_zero_gradient(
+    gap: bool, dtype: torch.dtype, device: str
+) -> None:
+    chi = [0.0, 2e-3 + 1e-3j, 0.0, 4e-3 + 1e-3j] if gap else [0.0, 0.0, 4e-3 + 1e-3j]
+    layers = np.zeros((1, len(chi), 4))
+    layers[0, 1:-1, 0] = 150.0
+    problem = {
+        "q": np.array([0.0]),
+        "stack_index": np.zeros(1, dtype=np.int64),
+        "layers": layers,
+        "tensor": np.array([[np.diag([c] * 3) for c in chi]], dtype=np.complex128),
+        "energies_ev": np.array([284.4]),
+    }
+    inputs = to_torch(problem, dtype, device)
+    leaves = [inputs[k].requires_grad_() for k in ("q", "layers", "tensor")]
+    refl = uniaxial_reflectance(**inputs)
+    refl.sum().backward()
+    assert refl.tolist() == [[1.0, 1.0]]
+    for leaf in leaves:
+        assert leaf.grad is not None
+        assert torch.all(leaf.grad == 0)

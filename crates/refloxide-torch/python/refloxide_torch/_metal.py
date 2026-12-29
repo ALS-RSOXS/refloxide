@@ -188,6 +188,22 @@ static inline C finish(Layer l, Modes m, Adj a, float k0sq, device float* g) {
     return a_bar + x_e_bar;
 }
 
+// (p, s) reflectance when the fronting kz is zero (vacuum at q = 0): the top
+// coefficient is -1, so R = 1, or 0 if every row is vacuum.
+static inline float2 grazing(device const float* rec, uint base, uint n) {
+    float2 r = float2(0.0f, 0.0f);
+    for (uint j = 0; j < n; j++) {
+        Layer l = load(rec, base + j);
+        if (!is_zero(l.chi_e)) {
+            r.x = 1.0f;
+        }
+        if (!is_zero(l.chi_o)) {
+            r.y = 1.0f;
+        }
+    }
+    return r;
+}
+
 // Reflectance [R_pp, R_ss] of points order[offset + t], t < count.
 kernel void recursion_forward(
     device float* out,
@@ -230,8 +246,11 @@ kernel void recursion_forward(
         lb = la;
         mb = ma;
     }
-    out[2 * idx] = min(dot(x_p, x_p), 1.0f);
-    out[2 * idx + 1] = min(dot(x_s, x_s), 1.0f);
+    // mb holds the fronting's modes after the loop.
+    out[2 * idx] = dot(mb.k_e, mb.k_e) == 0.0f ? grazing(rec, base, n).x
+                                               : min(dot(x_p, x_p), 1.0f);
+    out[2 * idx + 1] = dot(mb.k_o, mb.k_o) == 0.0f ? grazing(rec, base, n).y
+                                                   : min(dot(x_s, x_s), 1.0f);
 }
 
 // Gradient of sum(w * R) for blocks first_block + t, t < n_blocks. Block b
@@ -300,14 +319,22 @@ kernel void recursion_vjp(
             lb = la;
             mb = ma;
         }
+        // mb holds the fronting's modes here. With kz = 0 there, R is
+        // constant and the channel passes no gradient.
+        bool dead_p = dot(mb.k_e, mb.k_e) == 0.0f;
+        bool dead_s = dot(mb.k_o, mb.k_o) == 0.0f;
+        if (dead_p && dead_s) {
+            grad_q[idx] = 0.0f;
+            continue;
+        }
         float r_pp = dot(x_p, x_p);
         float r_ss = dot(x_s, x_s);
         C xb_s = ZERO;
-        if (!(r_ss > 1.0f)) {
+        if (!(dead_s || r_ss > 1.0f)) {
             xb_s = conjugate(x_s) * w[2 * idx + 1];
         }
         C xb_p = ZERO;
-        if (!(r_pp > 1.0f)) {
+        if (!(dead_p || r_pp > 1.0f)) {
             xb_p = conjugate(x_p) * w[2 * idx];
         }
 

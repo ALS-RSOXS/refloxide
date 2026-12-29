@@ -16,7 +16,7 @@
 
 use num_complex::Complex;
 
-use super::{csqrt, LayerCoeffs, Real};
+use super::{clip, csqrt, grazing_reflectance, vanishes, LayerCoeffs, Real};
 
 /// Gradient of `L` with respect to one layer record.
 ///
@@ -190,9 +190,9 @@ fn finish<T: Real>(
 /// # Returns
 /// `([R_pp, R_ss], dL/dq)`, each `R` clamped to at most one.
 ///
-/// Where a mode's `kz` is exactly zero (a vacuum fronting at `q = 0`), the
-/// adjoint through its square root is taken as zero, so every output stays
-/// finite. Panics if `grad` is shorter than `layers`.
+/// Where the fronting's `kz` is zero (vacuum at `q = 0`), `R = 1` and the
+/// gradient is zero. Elsewhere a root of exactly zero passes no adjoint.
+/// Panics if `grad` is shorter than `layers`.
 pub fn solve_point_recursive_vjp<T: Real>(
     q: T,
     k0: T,
@@ -240,13 +240,28 @@ pub fn solve_point_recursive_vjp<T: Real>(
         x_p = (f.r_p + u_p) / (one + f.r_p * u_p);
         mb = ma;
     }
-    let (r_pp, r_ss) = (x_p.norm_sqr(), x_s.norm_sqr());
-    let mut xb_s = if r_ss > T::one() {
+    // `mb` holds the fronting's modes here. With no normal wavevector there,
+    // `R` is constant and the channel passes no gradient.
+    let (dead_p, dead_s) = (vanishes(mb.k_e), vanishes(mb.k_o));
+    let r_pp = if dead_p {
+        grazing_reflectance(layers.iter().map(|l| l.chi_e))
+    } else {
+        x_p.norm_sqr()
+    };
+    let r_ss = if dead_s {
+        grazing_reflectance(layers.iter().map(|l| l.chi_o))
+    } else {
+        x_s.norm_sqr()
+    };
+    if dead_p && dead_s {
+        return ([r_pp, r_ss], T::zero());
+    }
+    let mut xb_s = if dead_s || r_ss > T::one() {
         zero
     } else {
         x_s.conj() * weights[1]
     };
-    let mut xb_p = if r_pp > T::one() {
+    let mut xb_p = if dead_p || r_pp > T::one() {
         zero
     } else {
         x_p.conj() * weights[0]
@@ -322,7 +337,7 @@ pub fn solve_point_recursive_vjp<T: Real>(
     } else {
         two * kzv2_bar.re * kz
     };
-    ([r_pp.min(T::one()), r_ss.min(T::one())], dq)
+    ([clip(r_pp), clip(r_ss)], dq)
 }
 
 #[cfg(test)]

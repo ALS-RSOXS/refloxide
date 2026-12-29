@@ -1543,6 +1543,30 @@ mod tests {
         }
     }
 
+    /// `q = 0` under vacuum is total reflection, also through a vacuum film
+    /// (skipped without an adapter; the f32 shaders are covered from Python).
+    #[test]
+    fn df64_total_reflection_at_zero_q() {
+        let Ok(ctx) = GpuContext::new() else {
+            return;
+        };
+        let iso = |re: f64, im: f64, thickness: f64| LayerCoeffs {
+            chi_o: Complex::new(re, im),
+            chi_e: Complex::new(re, im),
+            thickness,
+            sigma: 0.0,
+        };
+        let backing = iso(-8e-3, 2e-3, 0.0);
+        for film in [iso(0.0, 0.0, 150.0), iso(-4e-3, 2e-3, 150.0)] {
+            let stack = [iso(0.0, 0.0, 0.0), film, backing];
+            let r = ctx
+                .reflectivity_points_df64(&[0.0, 0.05], &[0, 0], &[0.144], &stack, 3)
+                .unwrap_or_else(|e| panic!("{e}"));
+            assert_eq!(r[0], [1.0, 1.0]);
+            assert!(r[1].iter().all(|&x| x > 0.0 && x < 1.0), "{r:?}");
+        }
+    }
+
     /// The reverse shader parses and validates with naga (no GPU needed).
     #[test]
     fn vjp_shader_validates() {

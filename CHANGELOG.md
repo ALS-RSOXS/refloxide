@@ -28,6 +28,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   gives the decaying wave in the uniaxial recursion, the uniaxial 4x4 and
   R-matrix kernels and the forward-mode derivative (JVP), matching wgpu and
   the general 4x4 kernel
+- **tmm:** At `q = 0` under vacuum the uniaxial recursion, its forward- and
+  reverse-mode derivatives and the wgpu shaders give `R = 1` with zero
+  derivatives, where a vacuum film or gap gave NaN
+- **tmm:** The CPU recursion returns NaN for a NaN layer or tensor entry
+  instead of `R = 1`
 
 ### Performance
 

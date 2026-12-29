@@ -148,6 +148,21 @@ fn rt(x: D) -> vec2<f32> {
     return vec2<f32>(r, 2.0 * dot(x.v, x.t));
 }
 
+// (p, s) reflectance when the fronting kz is zero (vacuum at q = 0): the top
+// coefficient is -1, so R = 1, or 0 if every row is vacuum.
+fn grazing(base: u32, n: u32) -> vec2<f32> {
+    var r = vec2<f32>(0.0, 0.0);
+    for (var j = 0u; j < n; j = j + 1u) {
+        if (any(layers[base + j].chi_e != vec2<f32>(0.0, 0.0))) {
+            r.x = 1.0;
+        }
+        if (any(layers[base + j].chi_o != vec2<f32>(0.0, 0.0))) {
+            r.y = 1.0;
+        }
+    }
+    return r;
+}
+
 @compute @workgroup_size(64)
 fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let idx = gid.x + gid.y * params.row_pitch;
@@ -195,7 +210,14 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         dlb = dla;
         mb = ma;
     }
-    let pp = rt(x_p);
-    let ss = rt(x_s);
+    var pp = rt(x_p);
+    var ss = rt(x_s);
+    // mb holds the fronting's modes after the loop.
+    if (dot(mb.k_e.v, mb.k_e.v) == 0.0) {
+        pp = vec2<f32>(grazing(base, n).x, 0.0);
+    }
+    if (dot(mb.k_o.v, mb.k_o.v) == 0.0) {
+        ss = vec2<f32>(grazing(base, n).y, 0.0);
+    }
     out[idx] = vec4<f32>(pp.x, ss.x, pp.y, ss.y);
 }

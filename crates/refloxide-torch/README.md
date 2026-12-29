@@ -40,10 +40,9 @@ It is not wired into the `refloxide` package, its CI or its releases.
   - An entry clipped because `R > 1` gets a zero gradient.
   - At a tie (`|q/2| == k0` or `R == 1`) the gradient passes, as in the native
     forward-mode derivative.
-  - At exactly `q = 0`, where a mode's `kz` is exactly 0, the reverse pass
-    takes a zero adjoint through that square root, so every output is
-    finite. In float32, whether that point's gradient survives the `R > 1`
-    clip depends on rounding.
+  - At `q = 0` under a vacuum fronting, `R` is exactly 1 (0 for a stack of
+    vacuum alone) and the gradient is zero, on CPU and `mps`. The torch-op
+    kernel does not have this rule yet and can return NaN there.
 - **Lossless layers.** For a backing (or any layer) with `beta` exactly 0
   below its critical angle, every engine takes the decaying wave: this crate
   on every device, the native recursion, the uniaxial 4x4 and R-matrix
