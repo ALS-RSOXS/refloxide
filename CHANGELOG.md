@@ -14,6 +14,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- The license is BSD-3-Clause instead of GPL-3.0. Code derived from GPL projects was
+  replaced; `THIRD_PARTY_NOTICES.md` credits NIST P-RSoXR
+
 ### Features
 
 - **tmm:** Add `uniaxial_reflectivity_points_vjp`, values plus the gradient of
