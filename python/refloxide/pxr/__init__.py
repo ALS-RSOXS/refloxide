@@ -2,9 +2,8 @@
 
 This package path is deprecated. Prefer the top-level modules
 (:mod:`refloxide.tmm`, :mod:`refloxide.optics`, :mod:`refloxide.data`,
-:mod:`refloxide.model`, :mod:`refloxide.objective`) and, for the pure-Python
-TMM, :mod:`refloxide.python.tmm`. Contents under ``pxr`` will relocate out of
-this namespace in a future release.
+:mod:`refloxide.model`, :mod:`refloxide.objective`). Contents under ``pxr``
+will relocate out of this namespace in a future release.
 """
 
 from __future__ import annotations

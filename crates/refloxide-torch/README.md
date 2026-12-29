@@ -45,8 +45,8 @@ It is not wired into the `refloxide` package, its CI or its releases.
     kernel does not have this rule yet and can return NaN there.
 - **Lossless layers.** For a backing (or any layer) with `beta` exactly 0
   below its critical angle, every engine takes the decaying wave: this crate
-  on every device, the native recursion, the uniaxial 4x4 and R-matrix
-  kernels, the forward-mode derivative and wgpu.
+  on every device, the native recursion, the R-matrix
+  kernel, the forward-mode derivative and wgpu.
 - **Depth.** There is no layer cap on any device: a stack of 10,000 film
   slabs runs value and gradient on CPU, `mps` and the torch-op kernel.
 - **`chunk_points`** has no effect on CPU (it is validated and otherwise

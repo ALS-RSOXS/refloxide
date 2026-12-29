@@ -89,12 +89,18 @@ def test_zero_q_is_total_reflection_with_zero_gradient(name: str, device: str) -
     assert np.all(jac[:, 0] == 0.0)
     assert np.all(np.isfinite(jac))
 
-    # On the CPU this entry runs the 4x4 kernel, which raises at q = 0.
-    if device == "gpu":
-        refl, _ = uniaxial_reflectivity_points(
-            q, index, layers, tensor, energies, device="gpu"
-        )
-        np.testing.assert_array_equal(refl[0], np.eye(2))
+    refl, tran = uniaxial_reflectivity_points(
+        q,
+        index,
+        layers,
+        tensor,
+        energies,
+        device=device,  # ty: ignore[invalid-argument-type]
+    )
+    np.testing.assert_array_equal(refl[0], np.eye(2))
+    if device == "cpu":
+        np.testing.assert_array_equal(tran[0], 0.0)
+        assert np.all(np.isfinite(tran))
 
 
 def test_all_vacuum_stack_reflects_nothing_at_zero_q(device: str) -> None:

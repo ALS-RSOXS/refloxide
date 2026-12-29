@@ -101,20 +101,18 @@ stacks).
 | `examples/gpu_backend_bench.py` | Cross-backend wall time and peak Python heap |
 
 Regenerate the uniaxial backend benchmark (1 slab and **10,000** film
-slabs). Backends: Rust CPU serial, Rust CPU parallel, GPU, and the in-tree
-**PyPXR / refnx plugin** uniaxial path (`refloxide.pxr.plugin`). Core
-refloxide CPU/GPU rows need only the built extension; the plugin row needs
-`refnx` from the **dev** or **plugin** extra:
+slabs). Backends: Rust CPU serial, Rust CPU parallel, GPU, and the pure-Python
+reference kernel (`refloxide.python.tmm`):
 
 ```bash
-uv sync --group dev --group plugin
+uv sync --group dev
 uv run python examples/gpu_backend_bench.py --plot
 ```
 
 Performance is not measured in CI. Pull requests include a before/after table
 from `make bench-compare` (see `CONTRIBUTING.md`); `--enforce-ranking` and
 `--min-gpu-speedup` remain available on the script for local checks of the
-ranking invariants (`GPU < parallel < serial < PyPXR` at 10k slabs).
+ranking invariants (`GPU < parallel < serial < Python` at 10k slabs).
 Automated precision checks live in
 `tests/test_gpu_precision.py` and skip when no GPU adapter is present; those
 tests do not import `refnx`.

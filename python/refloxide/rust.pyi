@@ -91,7 +91,7 @@ def uniaxial_reflectivity(
         The pool size can also be capped globally with the environment
         variable ``RAYON_NUM_THREADS``.
     device
-        ``"cpu"`` (default) runs the double-precision 4x4 kernel.
+        ``"cpu"`` (default) runs the double-precision kernel.
         ``"gpu"`` runs the single-precision uniaxial-z recursion on a
         process-wide GPU context (Metal, Vulkan, or DX12 via wgpu): inputs
         are narrowed to ``float32`` on the device, reflectance agrees with
@@ -118,9 +118,8 @@ def uniaxial_reflectivity(
         Layer count mismatch, fewer than two slabs, malformed input shapes,
         or non-finite or non-positive ``energy_ev``.
     RuntimeError
-        Dynamic matrix is singular at some (layer, q-index), with the
-        offending indices reported in the exception message; or, with
-        ``device="gpu"``, no GPU is available or the build lacks GPU support.
+        With ``device="gpu"``, no GPU is available or the build lacks GPU
+        support.
     """
     ...
 

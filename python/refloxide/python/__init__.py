@@ -1,12 +1,11 @@
 """Opt-in pure-Python implementations.
 
 Import a concrete submodule by name. This package does not re-export any
-symbols, so default ``refloxide`` / ``refloxide.tmm`` / ``refloxide.model``
-callers cannot accidentally pick up the Python path.
+symbols.
 
 Examples
 --------
-Pure-Python transfer-matrix kernel::
+Pure-Python transfer-matrix kernel, a reference to check and benchmark against::
 
     from refloxide.python.tmm import uniaxial_reflectivity
 

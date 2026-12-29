@@ -8,9 +8,8 @@ these symbols::
     vacuum = py.MaterialSLD("", density=0.0, energy=250.0, name="vacuum")
     model = py.ReflectModel(vacuum(0, 0) | ..., energy=250.0, pol="sp")
 
-Scatterers and :class:`ReflectModel` here evaluate reflectivity through
-:mod:`refloxide.python.tmm` (pure Python), not the Rust kernels. Prefer
-:mod:`refloxide.model` for the energy-deferred Rust-backed path.
+Structures and fitting objects here are pure Python; reflectivity runs on the
+Rust kernel. Prefer :mod:`refloxide.model` for the energy-deferred path.
 """
 
 from __future__ import annotations

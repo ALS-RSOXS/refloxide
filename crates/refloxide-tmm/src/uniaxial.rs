@@ -1,19 +1,14 @@
-//! Uniaxial 4x4 transfer matrix kernel.
+//! Uniaxial reflectivity drivers, parallel across q-points via [`rayon`].
 //!
-//! Port of `refloxide.pxr.tjf4x4.uniaxial_reflectivity`. The implementation
-//! is streaming, holding only the previous-layer `(kz, Di)` snapshot across
-//! iterations of the transfer chain, and parallel across q-points via
-//! [`rayon`]. This module validates inputs and packs tensors into
-//! [`LayerCoeffs`]; the per-q transfer chain itself lives in
-//! [`crate::kernel`].
+//! This module validates inputs and packs tensors into [`LayerCoeffs`]; the
+//! per-q recursions live in [`crate::kernel`].
 
 use nalgebra::Matrix3;
 use num_complex::Complex;
 use rayon::prelude::*;
 
-use crate::kernel::{self, LayerCoeffs, LayerGrad};
+use crate::kernel::{self, LayerCoeffs, LayerGrad, RecursiveLayer};
 use refloxide_core::error::{RefloxideError, Result};
-use refloxide_core::HC_EV_ANGSTROM;
 pub use refloxide_core::{
     jvp_coeffs, layer_coeffs, validate_batch, validate_points, wavenumber, Layer, PointsJvpOutput,
     PointsTangents, UniaxialBatchOutput, UniaxialOutput,
@@ -21,9 +16,6 @@ pub use refloxide_core::{
 
 /// Complex alias used throughout the kernel.
 type C = Complex<f64>;
-
-/// Polarized 2x2 reflectance and transmission blocks for one q-point.
-type PolBlock = ([[f64; 2]; 2], [[C; 2]; 2]);
 
 /// `([R_pp, R_ss], dL/dq)` for one point of the reverse pass.
 type PointVjp = ([f64; 2], f64);
@@ -47,9 +39,8 @@ type StackGrad = (Vec<[f64; 4]>, Vec<Matrix3<C>>);
 ///   is controlled by the `RAYON_NUM_THREADS` environment variable when set.
 ///
 /// # Errors
-/// Returns [`RefloxideError`] for shape mismatches, fewer than two slabs,
-/// non-finite or non-positive energies, and for singular dynamic matrices
-/// at any (q, layer).
+/// Returns [`RefloxideError`] for shape mismatches, fewer than two slabs, and
+/// non-finite or non-positive energies.
 pub fn uniaxial_reflectivity(
     q: &[f64],
     layers: &[Layer],
@@ -70,33 +61,14 @@ pub fn uniaxial_reflectivity(
         return Err(RefloxideError::InvalidEnergy(energy_ev));
     }
 
-    let wl = HC_EV_ANGSTROM / energy_ev;
-    let k0 = 2.0 * std::f64::consts::PI / wl;
-
-    let coeffs = layer_coeffs(layers, tensor);
-
-    let solve = |(i, qi): (usize, f64)| solve_q(qi, &coeffs, k0).map_err(|e| annotate(e, i));
-    let solved: Vec<PolBlock> = if parallel {
-        q.par_iter()
-            .copied()
-            .enumerate()
-            .map(solve)
-            .collect::<Result<Vec<_>>>()?
+    let k0 = wavenumber(energy_ev);
+    let hoisted = kernel::hoist_layers(k0, &layer_coeffs(layers, tensor));
+    let solve = |&qi: &f64| kernel::solve_point_rt(qi, k0, &hoisted);
+    let (refl, tran) = if parallel {
+        q.par_iter().map(solve).unzip()
     } else {
-        q.iter()
-            .copied()
-            .enumerate()
-            .map(solve)
-            .collect::<Result<Vec<_>>>()?
+        q.iter().map(solve).unzip()
     };
-
-    let mut refl = Vec::with_capacity(q.len());
-    let mut tran = Vec::with_capacity(q.len());
-    for (r, t) in solved {
-        refl.push(r);
-        tran.push(t);
-    }
-
     Ok(UniaxialOutput { refl, tran })
 }
 
@@ -104,16 +76,11 @@ pub fn uniaxial_reflectivity(
 ///
 /// Same inputs, validation, and `(0, 0) = R_pp`, `(1, 1) = R_ss` packing as
 /// [`uniaxial_reflectivity`], evaluated with the decoupled uniaxial-z
-/// recursion ([`crate::kernel::solve_point_recursive`]). In this scope the
-/// recursion equals the 4x4 chain in exact arithmetic and is more accurate
-/// in floating point (about `1e-14` relative against a 50-digit reference,
-/// versus `1e-11` for the transfer-matrix product), stable for thick
-/// absorbing films, and several times faster. Cross-polarized entries are
-/// exactly zero.
+/// recursion ([`crate::kernel::solve_point_recursive`]), without the extra
+/// work transmission takes. Cross-polarized entries are exactly zero.
 ///
 /// # Errors
-/// Shape and energy errors as for [`uniaxial_reflectivity`]; the
-/// recursion has no singular dynamic matrix.
+/// Shape and energy errors as for [`uniaxial_reflectivity`].
 pub fn uniaxial_reflectance(
     q: &[f64],
     layers: &[Layer],
@@ -146,6 +113,23 @@ pub fn uniaxial_reflectance(
     })
 }
 
+/// Wavenumber and hoisted records of every stack.
+fn hoist_stacks(
+    layers: &[Vec<Layer>],
+    tensor: &[Vec<Matrix3<C>>],
+    energies_ev: &[f64],
+) -> Vec<(f64, Vec<RecursiveLayer<f64>>)> {
+    layers
+        .iter()
+        .zip(tensor)
+        .zip(energies_ev)
+        .map(|((l, t), &e)| {
+            let k0 = wavenumber(e);
+            (k0, kernel::hoist_layers(k0, &layer_coeffs(l, t)))
+        })
+        .collect()
+}
+
 /// Computes polarized reflectance for many energies sharing one q-grid.
 ///
 /// # Parameters
@@ -156,8 +140,7 @@ pub fn uniaxial_reflectance(
 /// - `parallel`: distribute flattened `(energy, q)` pairs across rayon.
 ///
 /// # Errors
-/// Same contract as [`uniaxial_reflectivity`], with energy index included in
-/// singularity messages.
+/// Same contract as [`uniaxial_reflectivity`].
 pub fn uniaxial_reflectivity_batch(
     q: &[f64],
     layers: &[Vec<Layer>],
@@ -166,46 +149,20 @@ pub fn uniaxial_reflectivity_batch(
     parallel: bool,
 ) -> Result<UniaxialBatchOutput> {
     validate_batch(layers, tensor, energies_ev)?;
-    let n_e = energies_ev.len();
-
-    let coeffs: Vec<Vec<LayerCoeffs<f64>>> = layers
-        .iter()
-        .zip(tensor)
-        .map(|(l, t)| layer_coeffs(l, t))
-        .collect();
-    let k0: Vec<f64> = energies_ev.iter().map(|&e| wavenumber(e)).collect();
-
-    let pairs: Vec<(usize, usize)> = (0..n_e)
-        .flat_map(|ei| (0..q.len()).map(move |qi| (ei, qi)))
-        .collect();
-
-    let solve = |(ei, qi): (usize, usize)| {
-        let result = solve_q(q[qi], &coeffs[ei], k0[ei]);
-        result.map_err(|err| annotate_batch(err, ei, qi))
+    let hoisted = hoist_stacks(layers, tensor, energies_ev);
+    let solve_stack = |(k0, stack): &(f64, Vec<RecursiveLayer<f64>>)| {
+        let solve = |&qi: &f64| kernel::solve_point_rt(qi, *k0, stack);
+        if parallel {
+            q.par_iter().map(solve).unzip()
+        } else {
+            q.iter().map(solve).unzip()
+        }
     };
-
-    let solved: Vec<PolBlock> = if parallel {
-        pairs
-            .par_iter()
-            .copied()
-            .map(solve)
-            .collect::<Result<Vec<_>>>()?
+    let (refl, tran) = if parallel {
+        hoisted.par_iter().map(solve_stack).unzip()
     } else {
-        pairs
-            .iter()
-            .copied()
-            .map(solve)
-            .collect::<Result<Vec<_>>>()?
+        hoisted.iter().map(solve_stack).unzip()
     };
-
-    let n_q = q.len();
-    let mut refl = vec![vec![[[0.0; 2]; 2]; n_q]; n_e];
-    let mut tran = vec![vec![[[C::new(0.0, 0.0); 2]; 2]; n_q]; n_e];
-    for (idx, (ei, qi)) in pairs.iter().enumerate() {
-        let (r, t) = solved[idx];
-        refl[*ei][*qi] = r;
-        tran[*ei][*qi] = t;
-    }
 
     Ok(UniaxialBatchOutput { refl, tran })
 }
@@ -231,8 +188,7 @@ pub fn uniaxial_reflectivity_batch(
 /// # Errors
 /// Same contract as [`uniaxial_reflectivity_batch`], plus
 /// [`RefloxideError::InvalidShape`] for a length mismatch or out-of-range
-/// stack index; singularity errors report the stack as `energy_index` and
-/// the point as `q_index`.
+/// stack index.
 pub fn uniaxial_reflectivity_points(
     q: &[f64],
     stack_of: &[usize],
@@ -242,25 +198,16 @@ pub fn uniaxial_reflectivity_points(
     parallel: bool,
 ) -> Result<UniaxialOutput> {
     validate_points(q, stack_of, layers, tensor, energies_ev)?;
-    let coeffs: Vec<Vec<LayerCoeffs<f64>>> = layers
-        .iter()
-        .zip(tensor)
-        .map(|(l, t)| layer_coeffs(l, t))
-        .collect();
-    let k0: Vec<f64> = energies_ev.iter().map(|&e| wavenumber(e)).collect();
-    let solve = |i: usize| {
-        let si = stack_of[i];
-        solve_q(q[i], &coeffs[si], k0[si]).map_err(|err| annotate_batch(err, si, i))
+    let hoisted = hoist_stacks(layers, tensor, energies_ev);
+    let solve = |(&qi, &si): (&f64, &usize)| {
+        let (k0, stack) = &hoisted[si];
+        kernel::solve_point_rt(qi, *k0, stack)
     };
-    let solved: Vec<PolBlock> = if parallel {
-        (0..q.len())
-            .into_par_iter()
-            .map(solve)
-            .collect::<Result<_>>()?
+    let (refl, tran) = if parallel {
+        q.par_iter().zip(stack_of).map(solve).unzip()
     } else {
-        (0..q.len()).map(solve).collect::<Result<_>>()?
+        q.iter().zip(stack_of).map(solve).unzip()
     };
-    let (refl, tran) = solved.into_iter().unzip();
     Ok(UniaxialOutput { refl, tran })
 }
 
@@ -557,36 +504,6 @@ fn pack_stack_grad(grad: &[LayerGrad<f64>]) -> StackGrad {
         tensor_rows.push(m);
     }
     (layer_rows, tensor_rows)
-}
-
-fn annotate(err: RefloxideError, q_index: usize) -> RefloxideError {
-    match err {
-        RefloxideError::SingularDynamicMatrix { layer, .. } => {
-            RefloxideError::SingularDynamicMatrix {
-                layer,
-                q_index,
-                energy_index: None,
-            }
-        }
-        other => other,
-    }
-}
-
-fn annotate_batch(err: RefloxideError, energy_index: usize, q_index: usize) -> RefloxideError {
-    match err {
-        RefloxideError::SingularDynamicMatrix { layer, .. } => {
-            RefloxideError::SingularDynamicMatrix {
-                layer,
-                q_index,
-                energy_index: Some(energy_index),
-            }
-        }
-        other => other,
-    }
-}
-
-fn solve_q(qi: f64, coeffs: &[LayerCoeffs<f64>], k0: f64) -> Result<PolBlock> {
-    kernel::solve_point(qi, k0, coeffs)
 }
 
 #[cfg(test)]

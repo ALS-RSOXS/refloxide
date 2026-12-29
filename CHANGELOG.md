@@ -38,8 +38,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   wavelength moves by 4.4e-8 relative, so reflectance shifts slightly: most
   near interference minima
 
+- **tmm:** `uniaxial_reflectivity`, its batch and its points form gave a wrong
+  `R` (tens of percent) for stacks absorbing enough to overflow the 4x4 product,
+  and raised at `q = 0` and `q >= 2 k0`. They now run a decaying recursion that
+  also carries transmission, and have no singular case
+
+### Changed
+
+- `refloxide.pxr` and `refloxide.python.model` compute on the Rust kernel and
+  honour `parallel`
+- `refloxide.python.tmm` is a new NumPy implementation, kept as a reference to
+  benchmark and check against. Only `uniaxial_reflectivity` remains, returning
+  `(refl, tran)`; the `calculate_*` helpers are gone
+
 ### Performance
 
+- **tmm:** `uniaxial_reflectivity` on the CPU is about 6x faster for multilayers
 - **tmm:** Uniaxial recursion about 2x faster (one square-root rule, layer
   records hoisted out of the per-point loop)
 

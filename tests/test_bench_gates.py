@@ -15,7 +15,7 @@ _SPEC.loader.exec_module(_MOD)
 
 BACKEND_GPU = _MOD.BACKEND_GPU
 BACKEND_PARALLEL = _MOD.BACKEND_PARALLEL
-BACKEND_PYPXR = _MOD.BACKEND_PYPXR
+BACKEND_PYTHON = _MOD.BACKEND_PYTHON
 BACKEND_SERIAL = _MOD.BACKEND_SERIAL
 BenchRow = _MOD.BenchRow
 baseline_regressions = _MOD.baseline_regressions
@@ -42,7 +42,7 @@ def test_ranking_passes_when_gpu_wins() -> None:
         _row(BACKEND_GPU, 0.004),
         _row(BACKEND_PARALLEL, 0.14),
         _row(BACKEND_SERIAL, 0.78),
-        _row(BACKEND_PYPXR, 8.6),
+        _row(BACKEND_PYTHON, 8.6),
     ]
     assert ranking_failures(rows) == []
 
@@ -52,7 +52,7 @@ def test_ranking_fails_when_order_inverts() -> None:
         _row(BACKEND_GPU, 1.0),
         _row(BACKEND_PARALLEL, 0.14),
         _row(BACKEND_SERIAL, 0.78),
-        _row(BACKEND_PYPXR, 8.6),
+        _row(BACKEND_PYTHON, 8.6),
     ]
     failures = ranking_failures(rows)
     assert any("ranking" in item for item in failures)
@@ -77,7 +77,7 @@ def test_evaluate_gates_combines_checks() -> None:
         _row(BACKEND_GPU, 0.004),
         _row(BACKEND_PARALLEL, 0.14),
         _row(BACKEND_SERIAL, 0.78),
-        _row(BACKEND_PYPXR, 8.6),
+        _row(BACKEND_PYTHON, 8.6),
     ]
     current = list(baseline)
     assert (
@@ -98,13 +98,13 @@ def test_benchmark_action_json_is_custom_smaller_is_better(tmp_path) -> None:
         _row(BACKEND_GPU, 0.004, rss_mib=44.0),
         _row(BACKEND_PARALLEL, 0.14, rss_mib=32.0),
         _row(BACKEND_SERIAL, 0.78, rss_mib=32.0),
-        _row(BACKEND_PYPXR, 8.6, rss_mib=2000.0),
+        _row(BACKEND_PYTHON, 8.6, rss_mib=2000.0),
     ]
     entries = benchmark_action_entries(rows)
     names = {e["name"] for e in entries}
     assert "10k / GPU / time" in names
     assert "10k / GPU / rss" in names
-    assert "10k / PyPXR / time" in names
+    assert "10k / Python / time" in names
     gpu_time = next(e for e in entries if e["name"] == "10k / GPU / time")
     assert gpu_time["unit"] == "ms"
     assert abs(float(gpu_time["value"]) - 4.0) < 1e-9

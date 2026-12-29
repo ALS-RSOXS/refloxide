@@ -2605,12 +2605,7 @@ def _smeared_uniaxial_reflectivity(
     """Constant-dQ/Q resolution smearing, evaluated through the Rust kernel.
 
     Same log-grid + Gaussian-convolution + spline-interpolation technique
-    `refloxide.pxr.plugin.model._smeared_reflectivity` uses, but calling
-    `refloxide.tmm.uniaxial_reflectivity` (Rust) instead of
-    `refloxide.python.tmm.uniaxial_reflectivity` — the actual
-    "proper Rust consideration" fix, since the smearing math itself
-    (`numpy.convolve` over ~51 points, `scipy` spline evaluation) was
-    already cheap and vectorized; the old bottleneck was the kernel call.
+    `refloxide.pxr.plugin.model._smeared_reflectivity` uses.
     """
     from scipy.interpolate import splev, splrep
 
