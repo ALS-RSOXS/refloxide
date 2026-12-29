@@ -57,10 +57,6 @@ pub enum RefloxideError {
     /// The GPU backend could not acquire a device or failed during dispatch.
     #[error("gpu backend error: {0}")]
     Gpu(String),
-
-    /// The operating system refused to start worker threads.
-    #[error("could not start threads: {0}")]
-    ThreadPool(String),
 }
 
 /// Convenience alias used throughout the crate.

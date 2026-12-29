@@ -17,6 +17,8 @@
 use num_complex::Complex;
 use rayon::prelude::*;
 
+use crate::parallel::install;
+
 use refloxide_core::error::{RefloxideError, Result};
 pub use refloxide_core::{LayerCoeffs, Real};
 
@@ -482,7 +484,7 @@ pub fn solve_flat<T: Real>(
     };
     let total = k0.len() * n_q;
     Ok(if parallel {
-        (0..total).into_par_iter().map(solve).collect()
+        install(|| (0..total).into_par_iter().map(solve).collect())
     } else {
         (0..total).map(solve).collect()
     })
@@ -515,9 +517,11 @@ pub fn solve_flat_recursive<T: Real>(
     // Records are hoisted inside each stack's task, so only the stacks being
     // solved at the moment hold them.
     if parallel {
-        out.par_chunks_mut(n_q)
-            .zip(layers.par_chunks_exact(n_layers).zip(k0))
-            .for_each(|(chunk, (stack, &k))| solve_stack_hoisted(q, k, stack, chunk, true));
+        install(|| {
+            out.par_chunks_mut(n_q)
+                .zip(layers.par_chunks_exact(n_layers).zip(k0))
+                .for_each(|(chunk, (stack, &k))| solve_stack_hoisted(q, k, stack, chunk, true));
+        });
     } else {
         let stacks = layers.chunks_exact(n_layers).zip(k0);
         for (chunk, (stack, &k)) in out.chunks_mut(n_q).zip(stacks) {
@@ -541,7 +545,7 @@ pub(crate) fn solve_stack_hoisted<T: Real>(
     let hoisted = hoist_layers(k0, stack);
     let solve = |(o, &qi): (&mut [T; 2], &T)| *o = solve_point_hoisted(qi, k0, &hoisted);
     if parallel {
-        out.par_iter_mut().zip(q).for_each(solve);
+        install(|| out.par_iter_mut().zip(q).for_each(solve));
     } else {
         out.iter_mut().zip(q).for_each(solve);
     }
@@ -583,7 +587,7 @@ pub fn solve_flat_rmatrix<T: Real>(
     };
     let total = k0.len() * n_q;
     if parallel {
-        (0..total).into_par_iter().map(solve).collect()
+        install(|| (0..total).into_par_iter().map(solve).collect())
     } else {
         (0..total).map(solve).collect()
     }

@@ -27,7 +27,7 @@ macro_rules! bind {
             tensor: PyReadonlyArray4<'py, Complex<$t>>,
             energies_ev: PyReadonlyArray1<'py, $t>,
             clamp: bool,
-            threads: usize,
+            parallel: bool,
         ) -> PyResult<Bound<'py, PyArray2<$t>>> {
             let inputs = PointInputs {
                 q: q.as_slice()?,
@@ -37,7 +37,7 @@ macro_rules! bind {
                 energies_ev: energies_ev.as_slice()?,
                 n_rows: layers.shape()[1],
                 clamp,
-                threads,
+                parallel,
             };
             let out = PyArray2::<$t>::zeros(py, [inputs.q.len(), 2], false);
             {
@@ -60,7 +60,7 @@ macro_rules! bind {
             energies_ev: PyReadonlyArray1<'py, $t>,
             weights: PyReadonlyArray2<'py, $t>,
             clamp: bool,
-            threads: usize,
+            parallel: bool,
         ) -> PyResult<(
             Bound<'py, PyArray1<$t>>,
             Bound<'py, PyArray3<$t>>,
@@ -74,7 +74,7 @@ macro_rules! bind {
                 energies_ev: energies_ev.as_slice()?,
                 n_rows: layers.shape()[1],
                 clamp,
-                threads,
+                parallel,
             };
             let weights = weights.as_slice()?;
             let (n_stacks, n) = (layers.shape()[0], layers.shape()[1]);

@@ -36,6 +36,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Bug Fixes
 
+- Parallel functions no longer hang in a forked process (`multiprocessing` with
+  `fork`, PyTorch data-loading workers) whose parent had used them
 - **tmm:** A lossless layer (`beta` exactly 0) below its critical angle now
   gives the decaying wave in the uniaxial recursion, the uniaxial 4x4 and
   R-matrix kernels and the forward-mode derivative (JVP), matching wgpu and

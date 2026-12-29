@@ -9,6 +9,8 @@ use nalgebra::Matrix3;
 use num_complex::Complex;
 use rayon::prelude::*;
 
+use crate::parallel::install;
+
 use crate::kernel::{solve_point_general, GeneralLayer};
 use crate::uniaxial::{wavenumber, Layer};
 use refloxide_core::error::{RefloxideError, Result};
@@ -70,7 +72,7 @@ pub fn general_reflectivity(
     let solve_one = |qi: f64| -> Result<[[f64; 2]; 2]> { solve_point_general(qi, k0, &stack) };
 
     if parallel {
-        q.par_iter().map(|&qi| solve_one(qi)).collect()
+        install(|| q.par_iter().map(|&qi| solve_one(qi)).collect())
     } else {
         q.iter().map(|&qi| solve_one(qi)).collect()
     }

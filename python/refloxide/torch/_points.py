@@ -19,9 +19,9 @@ def compiled(device: torch.device) -> bool:
     return device.type == "cpu"
 
 
-def _threads() -> int:
-    """One if torch is limited to one thread, else 0 for rayon's default."""
-    return 1 if torch.get_num_threads() == 1 else 0
+def _parallel() -> bool:
+    """False where torch is limited to one thread, as in a data-loading worker."""
+    return torch.get_num_threads() > 1
 
 
 def _arrays(*tensors: torch.Tensor) -> list:
@@ -137,7 +137,7 @@ class _UniaxialReflectance(torch.autograd.Function):
             run(
                 *_arrays(q, stack_index, layers, tensor, energies_ev),
                 clamp=clamp,
-                threads=_threads(),
+                parallel=_parallel(),
             )
         )
 
@@ -166,7 +166,7 @@ class _UniaxialReflectance(torch.autograd.Function):
             grads = [
                 torch.from_numpy(g)
                 for g in run(
-                    *_arrays(*saved, grad_refl), clamp=ctx.clamp, threads=_threads()
+                    *_arrays(*saved, grad_refl), clamp=ctx.clamp, parallel=_parallel()
                 )
             ]
         grad_q, grad_layers, grad_tensor = grads

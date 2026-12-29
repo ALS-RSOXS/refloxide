@@ -43,9 +43,7 @@ fn to_pyerr(err: RefloxideError) -> PyErr {
         | RefloxideError::InvalidParameter(_) => {
             pyo3::exceptions::PyValueError::new_err(err.to_string())
         }
-        RefloxideError::SingularDynamicMatrix { .. }
-        | RefloxideError::Gpu(_)
-        | RefloxideError::ThreadPool(_) => {
+        RefloxideError::SingularDynamicMatrix { .. } | RefloxideError::Gpu(_) => {
             pyo3::exceptions::PyRuntimeError::new_err(err.to_string())
         }
     }

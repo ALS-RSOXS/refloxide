@@ -13,6 +13,7 @@
 pub mod bookended;
 pub mod general_stack;
 pub mod kernel;
+mod parallel;
 pub mod points;
 pub mod uniaxial;
 

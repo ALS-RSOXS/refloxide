@@ -7,6 +7,8 @@ use nalgebra::Matrix3;
 use num_complex::Complex;
 use rayon::prelude::*;
 
+use crate::parallel::install;
+
 use crate::kernel::{self, LayerCoeffs, LayerGrad, RecursiveLayer};
 use refloxide_core::error::{RefloxideError, Result};
 pub use refloxide_core::{
@@ -65,7 +67,7 @@ pub fn uniaxial_reflectivity(
     let hoisted = kernel::hoist_layers(k0, &layer_coeffs(layers, tensor));
     let solve = |&qi: &f64| kernel::solve_point_rt(qi, k0, &hoisted);
     let (refl, tran) = if parallel {
-        q.par_iter().map(solve).unzip()
+        install(|| q.par_iter().map(solve).unzip())
     } else {
         q.iter().map(solve).unzip()
     };
@@ -107,7 +109,7 @@ pub fn uniaxial_reflectance(
         [[r_pp, 0.0], [0.0, r_ss]]
     };
     Ok(if parallel {
-        q.par_iter().map(solve).collect()
+        install(|| q.par_iter().map(solve).collect())
     } else {
         q.iter().map(solve).collect()
     })
@@ -159,7 +161,7 @@ pub fn uniaxial_reflectivity_batch(
         }
     };
     let (refl, tran) = if parallel {
-        hoisted.par_iter().map(solve_stack).unzip()
+        install(|| hoisted.par_iter().map(solve_stack).unzip())
     } else {
         hoisted.iter().map(solve_stack).unzip()
     };
@@ -204,7 +206,7 @@ pub fn uniaxial_reflectivity_points(
         kernel::solve_point_rt(qi, *k0, stack)
     };
     let (refl, tran) = if parallel {
-        q.par_iter().zip(stack_of).map(solve).unzip()
+        install(|| q.par_iter().zip(stack_of).map(solve).unzip())
     } else {
         q.iter().zip(stack_of).map(solve).unzip()
     };
@@ -257,7 +259,7 @@ pub fn uniaxial_reflectivity_points_jvp(
     };
     let total = n_dirs * n_points;
     let solved: Vec<([f64; 2], [f64; 2])> = if parallel {
-        (0..total).into_par_iter().map(solve).collect()
+        install(|| (0..total).into_par_iter().map(solve).collect())
     } else {
         (0..total).map(solve).collect()
     };
@@ -300,7 +302,7 @@ fn reflectance_by_stack(
         kernel::solve_stack_hoisted(qs, k0[s], &coeffs[s], out, parallel);
     };
     if parallel {
-        groups.into_par_iter().for_each(solve);
+        install(|| groups.into_par_iter().for_each(solve));
     } else {
         groups.into_iter().for_each(solve);
     }
@@ -421,7 +423,7 @@ pub fn uniaxial_reflectivity_points_vjp(
         pack_stack_grad(&grad)
     };
     let rows: Vec<StackGrad> = if parallel {
-        groups.into_par_iter().map(solve).collect()
+        install(|| groups.into_par_iter().map(solve).collect())
     } else {
         groups.into_iter().map(solve).collect()
     };

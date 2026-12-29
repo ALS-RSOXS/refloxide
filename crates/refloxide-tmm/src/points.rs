@@ -6,19 +6,13 @@
 //! written to the caller's buffers.
 //!
 //! Points are grouped by stack (a stable counting sort) and run on
-//! [`PointInputs::threads`] threads: the calling thread alone for one, else a
-//! pool of this module's own. A pool belongs to the process that made it, so a
-//! forked child (a PyTorch data-loading worker) builds its own instead of
-//! waiting for threads that did not survive the fork. Each stack's kernel records are built inside its task and live
+//! rayon's pool, or on the calling thread alone. Each stack's kernel records are built inside its task and live
 //! only while its points are solved; the reverse pass sums gradient rows per
 //! chunk of a stack's points in a fixed order, so results do not depend on
 //! scheduling and no memory grows as points times layers.
 
-use std::sync::Mutex;
-
 use num_complex::Complex;
 use rayon::prelude::*;
-use rayon::{ThreadPool, ThreadPoolBuilder};
 use refloxide_core::error::{RefloxideError, Result};
 use refloxide_core::{LayerCoeffs, Real, HC_EV_ANGSTROM};
 
@@ -26,6 +20,7 @@ use crate::kernel::{
     hoist_layers, solve_kz_hoisted, solve_kz_recursive_vjp, solve_point_hoisted,
     solve_point_recursive_vjp, LayerGrad,
 };
+use crate::parallel::install;
 
 /// Smallest number of points one task of a stack's reverse pass handles.
 const MIN_CHUNK: usize = 16;
@@ -48,29 +43,8 @@ pub struct PointInputs<'a, T: Real> {
     /// Whether `|q / 2|` is limited to `k0`. If not, points past it get the
     /// analytic continuation of the recursion.
     pub clamp: bool,
-    /// Threads to run on; `0` for rayon's default (`RAYON_NUM_THREADS`, else
-    /// every core).
-    pub threads: usize,
-}
-
-/// The pool of `threads` threads of this process, made on first use.
-///
-/// Pools are never dropped: joining the threads of a pool inherited through a
-/// fork would block.
-fn pool(threads: usize) -> Result<&'static ThreadPool> {
-    static POOLS: Mutex<Vec<(u32, usize, &'static ThreadPool)>> = Mutex::new(Vec::new());
-    let pid = std::process::id();
-    let mut pools = POOLS.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(&(.., pool)) = pools.iter().find(|p| (p.0, p.1) == (pid, threads)) {
-        return Ok(pool);
-    }
-    let pool = ThreadPoolBuilder::new()
-        .num_threads(threads)
-        .build()
-        .map_err(|e| RefloxideError::ThreadPool(e.to_string()))?;
-    let pool: &'static ThreadPool = Box::leak(Box::new(pool));
-    pools.push((pid, threads, pool));
-    Ok(pool)
+    /// Whether to run on rayon's pool instead of the calling thread.
+    pub parallel: bool,
 }
 
 impl<'a, T: Real> PointInputs<'a, T> {
@@ -220,7 +194,7 @@ pub fn reflectance<T: Real>(inputs: PointInputs<'_, T>, refl: &mut [T]) -> Resul
                 solve_kz_hoisted(inputs.q[i] * T::lit(0.5), &hoisted)
             };
         };
-        if inputs.threads != 1 {
+        if inputs.parallel {
             out.par_iter_mut()
                 .zip(v.points(s).par_iter())
                 .for_each(point);
@@ -231,9 +205,9 @@ pub fn reflectance<T: Real>(inputs: PointInputs<'_, T>, refl: &mut [T]) -> Resul
     let stacks = runs(&mut sorted, &v.start)
         .into_iter()
         .filter(|(_, out)| !out.is_empty());
-    if inputs.threads != 1 {
+    if inputs.parallel {
         let stacks: Vec<_> = stacks.collect();
-        pool(inputs.threads)?.install(|| stacks.into_par_iter().for_each(solve));
+        install(|| stacks.into_par_iter().for_each(solve));
     } else {
         stacks.for_each(solve);
     }
@@ -275,9 +249,10 @@ pub fn gradient<T: Real + Default>(
     let v = inputs.group()?;
     let (layer_rows, tensor_rows) = (grads.layers, grads.tensor);
     let mut sorted = vec![T::zero(); n_points];
-    let threads = match inputs.threads {
-        1 => 1,
-        threads => pool(threads)?.current_num_threads(),
+    let threads = if inputs.parallel {
+        install(rayon::current_num_threads)
+    } else {
+        1
     };
     type Item<'s, T> = (((usize, &'s mut [T]), &'s mut [T]), &'s mut [Complex<T>]);
     let solve = |(((s, out), layer_row), tensor_row): Item<'_, T>| {
@@ -300,7 +275,7 @@ pub fn gradient<T: Real + Default>(
             }
             grad
         };
-        let partial: Vec<Vec<LayerGrad<T>>> = if threads > 1 {
+        let partial: Vec<Vec<LayerGrad<T>>> = if inputs.parallel {
             out.par_chunks_mut(chunk)
                 .zip(points.par_chunks(chunk))
                 .map(part)
@@ -336,9 +311,9 @@ pub fn gradient<T: Real + Default>(
         .zip(layer_rows.chunks_mut(n * 4))
         .zip(tensor_rows.chunks_mut(n * 9))
         .filter(|(((_, out), _), _)| !out.is_empty());
-    if threads > 1 {
+    if inputs.parallel {
         let stacks: Vec<_> = stacks.collect();
-        pool(inputs.threads)?.install(|| stacks.into_par_iter().for_each(solve));
+        install(|| stacks.into_par_iter().for_each(solve));
     } else {
         stacks.for_each(solve);
     }

@@ -24,7 +24,7 @@ def points_reflectance_f32(
     tensor: NDArray[np.complex64],
     energies_ev: NDArray[np.float32],
     clamp: bool,
-    threads: int,
+    parallel: bool,
 ) -> NDArray[np.float32]:
     """``[R_pp, R_ss]`` per point on C-contiguous arrays, computed in float32.
 
@@ -39,7 +39,7 @@ def points_reflectance_f64(
     tensor: NDArray[np.complex128],
     energies_ev: NDArray[np.float64],
     clamp: bool,
-    threads: int,
+    parallel: bool,
 ) -> NDArray[np.float64]:
     """As :func:`points_reflectance_f32`, in float64."""
 
@@ -51,7 +51,7 @@ def points_gradient_f32(
     energies_ev: NDArray[np.float32],
     weights: NDArray[np.float32],
     clamp: bool,
-    threads: int,
+    parallel: bool,
 ) -> tuple[NDArray[np.float32], NDArray[np.float32], NDArray[np.complex64]]:
     """Gradient of ``sum(weights * R)`` over ``(q, layers, tensor)``, in float32.
 
@@ -67,7 +67,7 @@ def points_gradient_f64(
     energies_ev: NDArray[np.float64],
     weights: NDArray[np.float64],
     clamp: bool,
-    threads: int,
+    parallel: bool,
 ) -> tuple[NDArray[np.float64], NDArray[np.float64], NDArray[np.complex128]]:
     """As :func:`points_gradient_f32`, in float64."""
 
