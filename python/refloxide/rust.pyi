@@ -30,6 +30,10 @@ def general_reflectivity(
     ----------
     q
         Scattering wavevectors in inverse angstroms. Shape ``(numpnts,)``.
+        This is the vacuum value ``q = 2 k0 sin(theta)``, also when the
+        fronting is not vacuum: with a fronting susceptibility ``chi_f`` and
+        a ``q_f`` measured inside it, pass ``sqrt(q_f**2 - 4 * k0**2 * chi_f)``.
+        ``|q|`` above ``2 k0`` (normal incidence) is clamped to it.
     layers
         Per-layer rows ``[d, sld_real, sld_imag, sigma]`` of shape
         ``(nlayers, 4)``. Fronting and backing thicknesses are ignored.
@@ -74,6 +78,10 @@ def uniaxial_reflectivity(
     ----------
     q
         Scattering wavevectors in inverse angstroms. Shape ``(numpnts,)``.
+        This is the vacuum value ``q = 2 k0 sin(theta)``, also when the
+        fronting is not vacuum: with a fronting susceptibility ``chi_f`` and
+        a ``q_f`` measured inside it, pass ``sqrt(q_f**2 - 4 * k0**2 * chi_f)``.
+        ``|q|`` above ``2 k0`` (normal incidence) is clamped to it.
     layers
         Per-layer rows ``[d, sld_real, sld_imag, sigma]`` of shape
         ``(nlayers, 4)``. The first and last rows describe the fronting and
@@ -137,6 +145,7 @@ def uniaxial_reflectivity_batch(
     ----------
     q
         Scattering wavevectors, shape ``(n_q,)``.
+        Vacuum value, clamped to ``2 k0``; see :func:`uniaxial_reflectivity`.
     layers
         Per-energy slab rows, shape ``(n_E, N, 4)``.
     tensor
@@ -284,6 +293,7 @@ def uniaxial_reflectivity_points(
     ----------
     q
         Scattering wavevector per point, shape ``(n_points,)``.
+        Vacuum value, clamped to ``2 k0``; see :func:`uniaxial_reflectivity`.
     stack_index
         Non-negative stack index per point, shape ``(n_points,)``; each entry
         must be ``< n_stacks``.

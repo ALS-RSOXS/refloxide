@@ -43,6 +43,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and raised at `q = 0` and `q >= 2 k0`. They now run a decaying recursion that
   also carries transmission, and have no singular case
 
+### Documentation
+
+- `q` is the vacuum value and is clamped to `2 k0`; how to convert a `q` defined
+  inside a non-vacuum fronting
+- Third-party notice for the NIST P-RSoXR code under `refloxide.pxr.plugin`
+
 ### Changed
 
 - `refloxide.pxr` and `refloxide.python.model` compute on the Rust kernel and
